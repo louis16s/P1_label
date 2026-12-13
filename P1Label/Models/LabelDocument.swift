@@ -119,9 +119,11 @@ struct LabelLayer: Identifiable, Codable, Hashable, Sendable {
     var width: Double
     var height: Double
     var rotation: Double = 0
+    var lineUsesEndpoints = false
     var isHidden = false
     var isLocked = false
     var text = ""
+    var autoFitsText = false
     var fontSizeMM: Double = 3
     var isBold = false
     var isItalic = false
@@ -129,15 +131,18 @@ struct LabelLayer: Identifiable, Codable, Hashable, Sendable {
     var isStrikethrough = false
     var textAlignment: LabelTextAlignment = .leading
     var fontName = ".AppleSystemUIFont"
-    var imageData: Data?
+    var imageData: Data? {
+        didSet { imageContentFingerprint = imageData?.hashValue ?? 0 }
+    }
+    private(set) var imageContentFingerprint = 0
     var imageThreshold = 0.62
     var imageAlgorithm: LabelImageAlgorithm = .floydSteinberg
     var imagePreviewMode: LabelImagePreviewMode = .color
     var imageScaleMode: LabelImageScaleMode = .fit
 
     private enum CodingKeys: String, CodingKey {
-        case id, kind, name, x, y, width, height, rotation, isHidden, isLocked
-        case text, fontSizeMM, isBold, isItalic, isUnderline, isStrikethrough
+        case id, kind, name, x, y, width, height, rotation, isHidden, isLocked, lineUsesEndpoints
+        case text, autoFitsText, fontSizeMM, isBold, isItalic, isUnderline, isStrikethrough
         case textAlignment, fontName, imageData, imageThreshold
         case imageAlgorithm, imagePreviewMode, imageScaleMode
     }
@@ -162,6 +167,7 @@ struct LabelLayer: Identifiable, Codable, Hashable, Sendable {
         textAlignment: LabelTextAlignment = .leading,
         fontName: String = ".AppleSystemUIFont",
         imageData: Data? = nil,
+        imageFingerprint: Int? = nil,
         imageThreshold: Double = 0.62,
         imageAlgorithm: LabelImageAlgorithm = .floydSteinberg,
         imagePreviewMode: LabelImagePreviewMode = .color,
@@ -186,6 +192,7 @@ struct LabelLayer: Identifiable, Codable, Hashable, Sendable {
         self.textAlignment = textAlignment
         self.fontName = fontName
         self.imageData = imageData
+        self.imageContentFingerprint = imageFingerprint ?? imageData?.hashValue ?? 0
         self.imageThreshold = imageThreshold
         self.imageAlgorithm = imageAlgorithm
         self.imagePreviewMode = imagePreviewMode
@@ -202,9 +209,11 @@ struct LabelLayer: Identifiable, Codable, Hashable, Sendable {
         width = try values.decodeIfPresent(Double.self, forKey: .width) ?? 10
         height = try values.decodeIfPresent(Double.self, forKey: .height) ?? 5
         rotation = try values.decodeIfPresent(Double.self, forKey: .rotation) ?? 0
+        lineUsesEndpoints = try values.decodeIfPresent(Bool.self, forKey: .lineUsesEndpoints) ?? false
         isHidden = try values.decodeIfPresent(Bool.self, forKey: .isHidden) ?? false
         isLocked = try values.decodeIfPresent(Bool.self, forKey: .isLocked) ?? false
         text = try values.decodeIfPresent(String.self, forKey: .text) ?? ""
+        autoFitsText = try values.decodeIfPresent(Bool.self, forKey: .autoFitsText) ?? false
         fontSizeMM = try values.decodeIfPresent(Double.self, forKey: .fontSizeMM) ?? 3
         isBold = try values.decodeIfPresent(Bool.self, forKey: .isBold) ?? false
         isItalic = try values.decodeIfPresent(Bool.self, forKey: .isItalic) ?? false
@@ -213,6 +222,7 @@ struct LabelLayer: Identifiable, Codable, Hashable, Sendable {
         textAlignment = try values.decodeIfPresent(LabelTextAlignment.self, forKey: .textAlignment) ?? .leading
         fontName = try values.decodeIfPresent(String.self, forKey: .fontName) ?? ".AppleSystemUIFont"
         imageData = try values.decodeIfPresent(Data.self, forKey: .imageData)
+        imageContentFingerprint = imageData?.hashValue ?? 0
         imageThreshold = try values.decodeIfPresent(Double.self, forKey: .imageThreshold) ?? 0.62
         imageAlgorithm = try values.decodeIfPresent(
             LabelImageAlgorithm.self,
@@ -223,7 +233,7 @@ struct LabelLayer: Identifiable, Codable, Hashable, Sendable {
             forKey: .imagePreviewMode
         ) ?? .printResult
         imageScaleMode = try values.decodeIfPresent(LabelImageScaleMode.self, forKey: .imageScaleMode) ?? .fit
-        if kind == .text, abs(height - fontSizeMM) < 0.051 {
+        if kind == .text, !autoFitsText, abs(height - fontSizeMM) < 0.051 {
             height = LabelTextMetrics.automaticHeightMM(
                 family: fontName,
                 fontSizeMM: fontSizeMM,
@@ -243,9 +253,11 @@ struct LabelLayer: Identifiable, Codable, Hashable, Sendable {
         try values.encode(width, forKey: .width)
         try values.encode(height, forKey: .height)
         try values.encode(rotation, forKey: .rotation)
+        if lineUsesEndpoints { try values.encode(true, forKey: .lineUsesEndpoints) }
         try values.encode(isHidden, forKey: .isHidden)
         try values.encode(isLocked, forKey: .isLocked)
         try values.encode(text, forKey: .text)
+        if autoFitsText { try values.encode(true, forKey: .autoFitsText) }
         try values.encode(fontSizeMM, forKey: .fontSizeMM)
         try values.encode(isBold, forKey: .isBold)
         try values.encode(isItalic, forKey: .isItalic)
@@ -285,10 +297,13 @@ struct LabelLayer: Identifiable, Codable, Hashable, Sendable {
         case .qrCode: title = "二维码"
         case .barcode: title = "Code 128 条码"
         case .image: title = "图片"
-        case .text: title = "文字"
+        case .text: title = "文本框"
         }
         var layer = LabelLayer(kind: kind, name: title, x: x, y: y, width: 16, height: 10)
-        if kind == .qrCode {
+        if kind == .line {
+            layer.lineUsesEndpoints = true
+            layer.height = LabelLineGeometry.hitHeight
+        } else if kind == .qrCode {
             layer.width = 16
             layer.height = 16
             layer.text = "https://example.com"
@@ -305,7 +320,8 @@ struct LabelLayer: Identifiable, Codable, Hashable, Sendable {
         name: String,
         x: Double,
         y: Double,
-        aspectRatio: Double? = nil
+        aspectRatio: Double? = nil,
+        imageFingerprint: Int? = nil
     ) -> LabelLayer {
         let ratio = max(0.05, aspectRatio ?? (4.0 / 3.0))
         var width = 24.0
@@ -321,7 +337,8 @@ struct LabelLayer: Identifiable, Codable, Hashable, Sendable {
             y: y,
             width: width,
             height: height,
-            imageData: data
+            imageData: data,
+            imageFingerprint: imageFingerprint
         )
     }
 }

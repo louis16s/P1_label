@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct P1LabelCommands: Commands {
@@ -12,13 +13,7 @@ struct P1LabelCommands: Commands {
         CommandGroup(replacing: .newItem) {
             Button("新建标签") { model.requestNewDocument() }
                 .keyboardShortcut("n")
-            Menu("从模板新建") {
-                ForEach(DocumentTemplate.allCases) { template in
-                    Button(template.displayName, systemImage: template.systemImage) {
-                        model.requestTemplate(template)
-                    }
-                }
-            }
+            Button("从模板新建…") { model.showsTemplateGallery = true }
             Button("打开标签…") { model.requestOpenDocument() }
                 .keyboardShortcut("o")
             Divider()
@@ -37,12 +32,22 @@ struct P1LabelCommands: Commands {
         }
 
         CommandGroup(replacing: .printItem) {
-            Button("打印当前标签…") { model.prepareDocumentPrint() }
+            Button(model.hasPrintWaitingInPrinterPane ? "继续打印…" : "打印当前标签…") {
+                if model.hasPrintWaitingInPrinterPane {
+                    showPrinterPane()
+                } else {
+                    openWindow(id: "main")
+                    model.prepareDocumentPrint()
+                }
+            }
                 .keyboardShortcut("p")
-                .disabled(model.document.layers.isEmpty)
-            Button("批量打印标签…") { model.prepareBatchPrint() }
+                .disabled(model.isSendingPrint || (model.document.layers.isEmpty && !model.hasPrintWaitingInPrinterPane))
+            Button("批量打印标签…") {
+                openWindow(id: "main")
+                model.prepareBatchPrint()
+            }
                 .keyboardShortcut("p", modifiers: [.command, .option])
-                .disabled(model.document.layers.isEmpty)
+                .disabled(model.document.layers.isEmpty || model.isSendingPrint)
         }
 
         CommandGroup(replacing: .undoRedo) {
@@ -55,32 +60,36 @@ struct P1LabelCommands: Commands {
         }
 
         CommandGroup(replacing: .pasteboard) {
-            Button("剪切") { model.cutSelectedLayers() }
+            Button("剪切") {
+                if let textEditor { textEditor.cut(nil) } else { model.cutSelectedLayers() }
+            }
                 .keyboardShortcut("x")
-                .disabled(!model.hasSelection || model.selectedLayerIsLocked)
-            Button("拷贝") { model.copySelectedLayers() }
+            Button("拷贝") {
+                if let textEditor { textEditor.copy(nil) } else { model.copySelectedLayers() }
+            }
                 .keyboardShortcut("c")
-                .disabled(!model.hasSelection)
-            Button("粘贴") { model.pasteSelectedLayers() }
+            Button("粘贴") {
+                if let textEditor { textEditor.paste(nil) } else { model.pasteSelectedLayers() }
+            }
                 .keyboardShortcut("v")
             Divider()
             Button("制作副本") { model.duplicateSelectedLayer() }
                 .keyboardShortcut("d")
                 .disabled(!model.hasSelection)
             Button("删除") { model.deleteSelectedLayer() }
-                .keyboardShortcut(.delete, modifiers: [])
                 .disabled(!model.hasSelection || model.selectedLayerIsLocked)
             Divider()
-            Button("全选") { model.selectAllLayers() }
+            Button("全选") {
+                if let textEditor { textEditor.selectAll(nil) } else { model.selectAllLayers() }
+            }
                 .keyboardShortcut("a")
-                .disabled(model.document.layers.isEmpty)
             Button("取消选择") { model.clearLayerSelection() }
                 .keyboardShortcut("a", modifiers: [.command, .shift])
                 .disabled(!model.hasSelection)
         }
 
         CommandMenu("插入") {
-            Button("文字") { model.addTextLayer() }
+            Button("文本框") { model.addTextLayer() }
                 .keyboardShortcut("t", modifiers: [.command, .option])
             Button("图片…") { model.requestImportImage() }
             Divider()
@@ -109,7 +118,7 @@ struct P1LabelCommands: Commands {
         }
 
         CommandMenu("打印机") {
-            Button("打印机设置…") { openWindow(id: "printer") }
+            Button("打印机设置…") { showPrinterPane() }
                 .keyboardShortcut(",", modifiers: [.command, .shift])
             Divider()
             Button("刷新 USB 连接") { model.refreshUSBDevices() }
@@ -120,13 +129,13 @@ struct P1LabelCommands: Commands {
             Button("导出脱敏诊断报告…") { model.requestExportDiagnosticReport() }
             Divider()
             Button("校准标签间隙…") {
-                openWindow(id: "printer")
-                model.preparePaperCalibration()
+                showPrinterPane()
+                model.preparePaperCalibration(from: .printer)
             }
             .disabled(!model.hasConnectedPrinter)
             Button("打印校准页…") {
-                openWindow(id: "printer")
-                model.prepareTestPrint()
+                showPrinterPane()
+                model.prepareTestPrint(from: .printer)
             }
             .keyboardShortcut("p", modifiers: [.command, .shift])
             .disabled(!model.hasConnectedPrinter)
@@ -143,6 +152,15 @@ struct P1LabelCommands: Commands {
                 openURL("https://github.com/louis16s/P1_label")
             }
         }
+    }
+
+    private var textEditor: NSTextView? {
+        NSApp.keyWindow?.firstResponder as? NSTextView
+    }
+
+    private func showPrinterPane() {
+        openWindow(id: "main")
+        model.showPrinterSettings()
     }
 
     private func alignmentButton(_ title: String, _ alignment: LayerAlignment) -> some View {

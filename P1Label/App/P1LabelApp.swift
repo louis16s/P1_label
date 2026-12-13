@@ -14,21 +14,19 @@ struct P1LabelApp: App {
     }
 
     var body: some Scene {
-        WindowGroup(id: "main") {
+        // The editor is a single-document desktop app. A singleton Window
+        // avoids multiple windows sharing one mutable document and removes
+        // the need for runtime tab-bar cleanup.
+        Window("P1 Label", id: "main") {
             ContentView(model: model)
-                .frame(minWidth: 1_000, minHeight: 680)
+                .frame(minWidth: 960, minHeight: 600)
                 .onAppear { appDelegate.model = model }
         }
-        .defaultSize(width: 1_260, height: 820)
+        .defaultSize(width: 1_000, height: 640)
+        .defaultLaunchBehavior(.presented)
         .commands {
             P1LabelCommands(model: model)
         }
-
-        Window("打印机", id: "printer") {
-            PrinterView(model: model)
-                .frame(minWidth: 520, minHeight: 520)
-        }
-        .defaultSize(width: 580, height: 620)
 
         Window("关于 P1 Label", id: "about") {
             AboutView()
@@ -44,12 +42,14 @@ struct P1LabelApp: App {
 
         Window("打印历史", id: "print-history") {
             PrintHistoryView(model: model)
+                .printConfirmation(model, at: .history)
                 .frame(minWidth: 560, minHeight: 420)
         }
         .defaultSize(width: 680, height: 520)
 
         Settings {
             SettingsView(model: model)
+                .printConfirmation(model, at: .settings)
         }
     }
 }

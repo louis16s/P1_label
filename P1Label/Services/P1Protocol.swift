@@ -55,6 +55,8 @@ enum P1Protocol {
         return Data([0x1F, 0x44, 0x01, UInt8(clamping: speed - 1), 0x88])
     }
 
+    static let rowHeaderBytes = 4
+
     static func printRow(_ row: Data) -> Data {
         precondition(row.count <= Int(UInt16.max) / 8)
         let bitCount = UInt16(row.count * 8)

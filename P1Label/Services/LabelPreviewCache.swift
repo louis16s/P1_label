@@ -21,36 +21,28 @@ final class LabelPreviewCache {
         images.removeAllObjects()
     }
 
-    func imagePreview(for layer: LabelLayer, scale: Double) -> NSImage? {
+    func imagePreview(for layer: LabelLayer, scale: Double) async -> NSImage? {
         guard let data = layer.imageData,
               layer.width.isFinite,
               layer.height.isFinite,
               scale.isFinite else { return nil }
-        let width = Int(min(4_096, max(1, (layer.width * scale).rounded())))
-        let height = Int(min(4_096, max(1, (layer.height * scale).rounded())))
-        let key = NSString(
-            string: [
-                "image",
-                layer.id.uuidString,
-                String(data.count),
-                String(width),
-                String(height),
-                layer.imagePreviewMode.rawValue,
-                layer.imageAlgorithm.rawValue,
-                layer.imageScaleMode.rawValue,
-                String(layer.imageThreshold)
-            ].joined(separator: ":")
-        )
+        let (key, width, height) = imageKey(for: layer, scale: scale)
         if let cached = images.object(forKey: key) { return cached }
-        guard let cgImage = LabelImageProcessor.previewImage(
-            data: data,
-            width: width,
-            height: height,
-            previewMode: layer.imagePreviewMode,
-            threshold: layer.imageThreshold,
-            algorithm: layer.imageAlgorithm,
-            scaleMode: layer.imageScaleMode
-        ) else { return nil }
+        let worker = Task.detached(priority: .userInitiated) {
+            LabelImageProcessor.previewImage(
+                data: data, width: width, height: height,
+                previewMode: layer.imagePreviewMode,
+                threshold: layer.imageThreshold,
+                algorithm: layer.imageAlgorithm,
+                scaleMode: layer.imageScaleMode
+            )
+        }
+        let rendered = await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
+        guard !Task.isCancelled, let cgImage = rendered else { return nil }
         let image = NSImage(
             cgImage: cgImage,
             size: NSSize(width: cgImage.width, height: cgImage.height)
@@ -59,8 +51,28 @@ final class LabelPreviewCache {
         return image
     }
 
+    func imageKey(for layer: LabelLayer, scale: Double) -> (key: NSString, width: Int, height: Int) {
+        let width = Int(min(4_096, max(1, (layer.width * scale).rounded())))
+        let height = Int(min(4_096, max(1, (layer.height * scale).rounded())))
+        let components = [
+            "image",
+            layer.id.uuidString,
+            String(layer.imageData?.count ?? 0),
+            String(layer.imageContentFingerprint),
+            String(width),
+            String(height),
+            layer.imagePreviewMode.rawValue,
+            layer.imageAlgorithm.rawValue,
+            layer.imageScaleMode.rawValue,
+            String(layer.imageThreshold)
+        ]
+        let key = NSString(string: components.joined(separator: ":"))
+        return (key, width, height)
+    }
+
     func qrCode(_ value: String) -> NSImage? {
-        let content = value.isEmpty ? "P1 Label" : value
+        guard LabelCodeContent.issue(kind: .qrCode, text: value) == nil else { return nil }
+        let content = value
         let key = NSString(string: "qr:\(content)")
         if let cached = images.object(forKey: key) { return cached }
 
@@ -76,7 +88,8 @@ final class LabelPreviewCache {
     }
 
     func barcode(_ value: String) -> NSImage? {
-        let content = value.isEmpty ? "P1-0001" : value
+        guard LabelCodeContent.issue(kind: .barcode, text: value) == nil else { return nil }
+        let content = value
         let key = NSString(string: "barcode:\(content)")
         if let cached = images.object(forKey: key) { return cached }
         guard let image = LabelRasterizer.barcodeImage(for: content) else { return nil }

@@ -41,15 +41,15 @@ enum PhotoCalibrationError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .cannotReadImage:
-            "无法读取这张照片，请改用 HEIC、JPEG 或 PNG。"
+            "无法读取这张照片，请改用 HEIC、JPEG 或 PNG"
         case .paperEdgeNotFound:
-            "没有可靠识别到整张标签纸的四条外边。请将标签取下，单独平放在深色背景上再拍摄。"
+            "没有可靠识别到整张标签纸的四条外边；请将标签取下，单独平放在深色背景上再拍摄"
         case .printedFrameNotFound:
-            "识别到了标签纸，但没有找到定位标签的内框。请确认照片中是“打印定位标签”生成的图案。"
+            "识别到了标签纸，但没有找到定位标签的内框；请确认照片中是“打印定位标签”生成的图案"
         case .lowConfidence:
-            "纸张边缘或定位框不够清晰，本次结果未自动套用。请正对标签、避免阴影和其他标签重叠后重拍。"
+            "纸张边缘或定位框不够清晰，本次结果未自动套用；请正对标签、避免阴影和其他标签重叠后重拍"
         case .implausibleResult:
-            "测得的偏移超出安全范围，本次结果未自动套用。请检查纸张尺寸后重新打印定位标签。"
+            "测得的偏移超出安全范围，本次结果未自动套用；请检查纸张尺寸后重新打印定位标签"
         }
     }
 }

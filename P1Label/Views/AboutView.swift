@@ -8,9 +8,15 @@ struct AboutView: View {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "开发版"
     }
 
+    private var buildNumber: String? {
+        guard let value = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+              !value.isEmpty else { return nil }
+        return value
+    }
+
     var body: some View {
         VStack(spacing: 20) {
-            AboutIdentityHeader(version: version)
+            AboutIdentityHeader(version: version, buildNumber: buildNumber)
 
             VStack(spacing: 0) {
                 AboutDetailRow(title: "作者", value: "louis16s", systemImage: "person.crop.circle")
@@ -96,6 +102,12 @@ struct AboutView: View {
 
 private struct AboutIdentityHeader: View {
     let version: String
+    let buildNumber: String?
+
+    private var versionLabel: String {
+        if let buildNumber { return "版本 \(version) · 构建 \(buildNumber)" }
+        return "版本 \(version)"
+    }
 
     var body: some View {
         VStack(spacing: 10) {
@@ -113,7 +125,8 @@ private struct AboutIdentityHeader: View {
                     .foregroundStyle(.secondary)
             }
 
-            Text("版本 \(version)")
+            Text(verbatim: versionLabel)
+                .textSelection(.enabled)
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 10)

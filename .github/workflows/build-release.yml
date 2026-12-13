@@ -18,30 +18,43 @@ jobs:
     name: macOS 26 ARM64
     runs-on: macos-26
     permissions:
-      contents: write
+      contents: read
 
     steps:
       - name: 检出源代码
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: 安装 libusb
         run: brew install libusb
 
       - name: 运行测试
-        run: swift test
+        run: swift test -c release --no-parallel
+
+      - name: 严格 Release 编译
+        run: swift build -c release --product P1Label -Xswiftc -warnings-as-errors
 
       - name: 构建独立应用
         env:
           P1_LABEL_BUILD_NUMBER: ${{ github.run_number }}
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            export P1_LABEL_VERSION="${GITHUB_REF_NAME}"
+            test "${GITHUB_REF_NAME#v}" = "$(tr -d '[:space:]' < VERSION)"
+            export P1_LABEL_BUILD_NUMBER=1
           fi
           ./script/build_and_run.sh --package
 
       - name: 验证应用
         run: |
-          codesign --verify --deep --strict artifacts/latest/P1Label.app
+          set -euo pipefail
+          app=artifacts/latest/P1Label.app
+          codesign --verify --deep --strict "$app"
+          unzip -tq artifacts/latest/P1Label-macOS26-arm64.zip
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = "${GITHUB_REF_NAME#v}"
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$app/Contents/Info.plist")" = 1
+          fi
           test "$(uname -m)" = "arm64"
           file artifacts/latest/P1Label.app/Contents/MacOS/P1Label | grep -q "arm64"
           otool -L artifacts/latest/P1Label.app/Contents/MacOS/P1Label | grep -q "@executable_path/../Frameworks/libusb-1.0.0.dylib"
@@ -54,13 +67,38 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  release:
+    name: 创建 GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: 检出发布说明
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 下载构建产物
+        uses: actions/download-artifact@v4
+        with:
+          name: P1Label-macOS26-arm64
+          path: artifacts/latest
+
       - name: 发布 GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
+          notes=(--generate-notes)
+          release_notes="docs/releases/${GITHUB_REF_NAME}.md"
+          if [[ -f "$release_notes" ]]; then
+            notes=(--notes-file "$release_notes")
+          fi
           gh release create "${GITHUB_REF_NAME}" \
             artifacts/latest/P1Label-macOS26-arm64.zip \
             --verify-tag \
-            --generate-notes \
+            "${notes[@]}" \
             --title "P1 Label ${GITHUB_REF_NAME}"

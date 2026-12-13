@@ -11,6 +11,7 @@ struct CanvasLayerInputCapture: NSViewRepresentable {
     let onMove: (Double, Double) -> Void
     let onDrag: (CGSize) -> Void
     let onDragEnded: () -> Void
+    var onDelete: (() -> Void)? = nil
 
     func makeNSView(context: Context) -> KeyView {
         let view = KeyView()
@@ -20,6 +21,7 @@ struct CanvasLayerInputCapture: NSViewRepresentable {
         view.onMove = onMove
         view.onDrag = onDrag
         view.onDragEnded = onDragEnded
+        view.onDelete = onDelete
         return view
     }
 
@@ -30,6 +32,7 @@ struct CanvasLayerInputCapture: NSViewRepresentable {
         view.onMove = onMove
         view.onDrag = onDrag
         view.onDragEnded = onDragEnded
+        view.onDelete = onDelete
     }
 
     final class KeyView: NSView {
@@ -39,6 +42,7 @@ struct CanvasLayerInputCapture: NSViewRepresentable {
         var onMove: ((Double, Double) -> Void)?
         var onDrag: ((CGSize) -> Void)?
         var onDragEnded: (() -> Void)?
+        var onDelete: (() -> Void)?
         // Keep the origin in window coordinates. The represented view moves as
         // its layer is dragged; a local-coordinate origin would move with it
         // and feed an opposing translation back into the drag on every frame.
@@ -74,6 +78,8 @@ struct CanvasLayerInputCapture: NSViewRepresentable {
         override func keyDown(with event: NSEvent) {
             let step = event.modifierFlags.contains(.shift) ? 1.0 : normalStep
             switch event.keyCode {
+            case 51, 117:
+                if let onDelete { onDelete() } else { super.keyDown(with: event) }
             case 123: onMove?(-step, 0) // left
             case 124: onMove?(step, 0)  // right
             case 125: onMove?(0, step)  // down

@@ -1,7 +1,9 @@
 import CoreGraphics
 
 enum CanvasLayout {
-    static let paperPadding = 28.0
+    // Preserve a small buffer for the selection handles and paper shadow;
+    // the page itself can otherwise occupy more of the editor.
+    static let paperPadding = 12.0
     static let noScrollZoom = 1.1
     static let roundingSafety = 2.0
 

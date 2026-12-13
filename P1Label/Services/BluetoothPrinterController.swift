@@ -1,13 +1,16 @@
 @preconcurrency import CoreBluetooth
 import Foundation
+import Observation
 import OSLog
 
 @MainActor
-final class BluetoothPrinterController: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
-    @Published private(set) var state: PrinterConnectionState = .disconnected
-    @Published private(set) var peripherals: [DiscoveredPeripheral] = []
-    @Published private(set) var latestDeviceStatus: P1DeviceStatus?
-    @Published private(set) var lastTransferByteCount = 0
+@Observable
+final class BluetoothPrinterController: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
+    private(set) var state: PrinterConnectionState = .disconnected
+    private(set) var peripherals: [DiscoveredPeripheral] = []
+    private(set) var latestDeviceStatus: P1DeviceStatus?
+    private var statusQueryInProgress = false
+    private(set) var lastTransferByteCount = 0
     private var manager: CBCentralManager?
     private var scanRequested = false
     private var scanTimeout: Task<Void, Never>?
@@ -22,6 +25,8 @@ final class BluetoothPrinterController: NSObject, ObservableObject, CBCentralMan
     private var writableCandidates: [WritableCandidate] = []
     private var notifyCandidates: [CBCharacteristic] = []
     private var pendingWriteData: Data?
+    private var pendingAttempt: PrintWriteAttempt?
+    private var pendingWriteID: UUID?
     private var pendingWriteOffset = 0
     private var pendingWriteContinuation: CheckedContinuation<Void, Error>?
     private var pacedWriteTask: Task<Void, Never>?
@@ -56,10 +61,10 @@ final class BluetoothPrinterController: NSObject, ObservableObject, CBCentralMan
         guard !scanRequested else { return }
         switch CBCentralManager.authorization {
         case .denied:
-            state = .failed("蓝牙权限已关闭，请在系统设置的“隐私与安全性”中允许 P1 Label。")
+            state = .failed("蓝牙权限已关闭，请在系统设置的“隐私与安全性”中允许 P1 Label")
             return
         case .restricted:
-            state = .failed("此 Mac 不允许使用蓝牙。")
+            state = .failed("此 Mac 不允许使用蓝牙")
             return
         case .allowedAlways, .notDetermined:
             break
@@ -69,6 +74,7 @@ final class BluetoothPrinterController: NSObject, ObservableObject, CBCentralMan
 
         scanRequested = true
         peripherals.removeAll()
+        nativePeripherals.removeAll()
         state = .scanning
         if manager == nil {
             // Creating CBCentralManager is the operation that can trigger the
@@ -94,11 +100,11 @@ final class BluetoothPrinterController: NSObject, ObservableObject, CBCentralMan
             case .poweredOn:
                 beginScanIfReady()
             case .poweredOff:
-                handleUnavailableBluetooth("请先打开 Mac 蓝牙。")
+                handleUnavailableBluetooth("请先打开 Mac 蓝牙")
             case .unauthorized:
-                handleUnavailableBluetooth("P1 Label 没有蓝牙权限。")
+                handleUnavailableBluetooth("P1 Label 没有蓝牙权限")
             case .unsupported:
-                handleUnavailableBluetooth("此 Mac 不支持蓝牙低功耗。")
+                handleUnavailableBluetooth("此 Mac 不支持蓝牙低功耗")
             case .resetting:
                 connectionTimeout?.cancel()
                 connectionTimeout = nil
@@ -115,6 +121,12 @@ final class BluetoothPrinterController: NSObject, ObservableObject, CBCentralMan
 
     nonisolated func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
         let advertisedName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
+        guard Self.isLikelyP1(
+            name: advertisedName ?? peripheral.name,
+            serviceUUIDs: advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID]
+        ) else {
+            return
+        }
         let entry = DiscoveredPeripheral(
             id: peripheral.identifier,
             name: advertisedName ?? peripheral.name ?? "未命名蓝牙设备",
@@ -139,11 +151,11 @@ final class BluetoothPrinterController: NSObject, ObservableObject, CBCentralMan
 
     func connect(to id: UUID) {
         guard let peripheral = nativePeripherals[id] else {
-            state = .failed("设备已离开扫描范围，请重新扫描。")
+            state = .failed("设备已离开扫描范围，请重新扫描")
             return
         }
         guard let manager, manager.state == .poweredOn else {
-            state = .failed("蓝牙尚未准备好，请重新扫描。")
+            state = .failed("蓝牙尚未准备好，请重新扫描")
             return
         }
         stopScan()
@@ -188,7 +200,10 @@ final class BluetoothPrinterController: NSObject, ObservableObject, CBCentralMan
         finishPendingWrite(throwing: CancellationError())
     }
 
-    func send(_ data: Data) async throws {
+    func send(_ data: Data, attempt: PrintWriteAttempt? = nil) async throws {
+        guard data.count <= PrintJobBuilder.maximumJobBytes else {
+            throw PrinterTransportError.dataTooLarge
+        }
         guard let connectedPeripheral,
               connectedPeripheral.state == .connected,
               writeCharacteristic != nil else {
@@ -198,22 +213,50 @@ final class BluetoothPrinterController: NSObject, ObservableObject, CBCentralMan
             throw PrinterTransportError.busy
         }
         guard !data.isEmpty else { return }
+        let writeID = UUID()
 
-        try await withCheckedThrowingContinuation { continuation in
-            pendingWriteData = data
-            pendingWriteOffset = 0
-            pendingWriteContinuation = continuation
-            scheduleWriteTimeout(forByteCount: data.count)
-            logger.debug("Starting Bluetooth transfer: \(data.count, privacy: .public) bytes")
-            writeNextChunk()
+        try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            try await withCheckedThrowingContinuation { continuation in
+                pendingWriteID = writeID
+                pendingAttempt = attempt
+                pendingWriteData = data
+                pendingWriteOffset = 0
+                pendingWriteContinuation = continuation
+                scheduleWriteTimeout(forByteCount: data.count)
+                logger.debug("Starting Bluetooth transfer: \(data.count, privacy: .public) bytes")
+                writeNextChunk()
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, pendingWriteID == writeID else { return }
+                cancelCurrentTransfer()
+            }
         }
     }
 
-    func requestPrinterStatus() async throws -> P1DeviceStatus? {
+    func requestPrinterStatus() async throws -> P1DeviceStatus {
+        while statusQueryInProgress {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        statusQueryInProgress = true
+        defer { statusQueryInProgress = false }
+        try Task.checkCancellation()
         latestDeviceStatus = nil
+        statusBuffer.removeAll(keepingCapacity: true)
         try await send(Self.statusQuery)
-        try? await Task.sleep(for: .milliseconds(350))
-        return latestDeviceStatus
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(2))
+        while clock.now < deadline {
+            try Task.checkCancellation()
+            guard isConnected else { throw PrinterTransportError.disconnected }
+            if let status = latestDeviceStatus { return status }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        // A silent printer must not be reported as a device status: callers
+        // surface the timeout so a missing answer stays distinguishable from
+        // "ready" or an actual fault code.
+        throw PrinterTransportError.timedOut("蓝牙状态查询")
     }
 
     nonisolated func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
@@ -244,7 +287,7 @@ final class BluetoothPrinterController: NSObject, ObservableObject, CBCentralMan
             self.connectedPeripheral = nil
             self.writeCharacteristic = nil
             self.notifyCharacteristic = nil
-            self.state = .failed(error?.localizedDescription ?? "无法连接蓝牙打印机。")
+            self.state = .failed(error?.localizedDescription ?? "无法连接蓝牙打印机")
         }
     }
 
@@ -356,7 +399,9 @@ final class BluetoothPrinterController: NSObject, ObservableObject, CBCentralMan
         error: Error?
     ) {
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, connectedPeripheral === peripheral,
+                  writeCharacteristic === characteristic,
+                  pendingWriteContinuation != nil else { return }
             if let error {
                 finishPendingWrite(throwing: error)
             } else {
@@ -367,7 +412,8 @@ final class BluetoothPrinterController: NSObject, ObservableObject, CBCentralMan
 
     nonisolated func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
         Task { @MainActor [weak self] in
-            guard let self, pacedWriteTask == nil else { return }
+            guard let self, connectedPeripheral === peripheral,
+                  writeType == .withoutResponse, pacedWriteTask == nil else { return }
             writeNextChunk()
         }
     }
@@ -378,7 +424,9 @@ final class BluetoothPrinterController: NSObject, ObservableObject, CBCentralMan
         error: Error?
     ) {
         Task { @MainActor [weak self] in
-            guard let self, error == nil, let value = characteristic.value else { return }
+            guard let self, connectedPeripheral === peripheral,
+                  notifyCharacteristic === characteristic,
+                  error == nil, let value = characteristic.value else { return }
             statusBuffer.append(value)
             parseStatusFrames()
         }
@@ -511,6 +559,24 @@ final class BluetoothPrinterController: NSObject, ObservableObject, CBCentralMan
         return priority
     }
 
+    nonisolated private static func isLikelyP1(name: String?, serviceUUIDs: [CBUUID]?) -> Bool {
+        let normalizedName = name?.lowercased() ?? ""
+        if normalizedName.contains("p1")
+            || normalizedName.contains("detong")
+            || normalizedName.contains("detonger") {
+            return true
+        }
+        let knownServices: Set<String> = [
+            "FFE0",
+            "18F0",
+            "49535343-FE7D-4AE5-8FA9-9FAFD205E455",
+            "E7810A71-73AE-499D-8C15-FAA9AEF0C3F2"
+        ]
+        return serviceUUIDs?.contains {
+            knownServices.contains($0.uuidString.uppercased())
+        } == true
+    }
+
     private func writeNextChunk() {
         guard let peripheral = connectedPeripheral,
               let characteristic = writeCharacteristic,
@@ -530,6 +596,7 @@ final class BluetoothPrinterController: NSObject, ObservableObject, CBCentralMan
             }
             guard peripheral.canSendWriteWithoutResponse else { return }
             let end = min(data.count, pendingWriteOffset + maximum)
+            if pendingWriteOffset == 0 { pendingAttempt?.willWrite() }
             peripheral.writeValue(
                 data.subdata(in: pendingWriteOffset..<end),
                 for: characteristic,
@@ -549,6 +616,7 @@ final class BluetoothPrinterController: NSObject, ObservableObject, CBCentralMan
             return
         }
         let end = min(data.count, pendingWriteOffset + maximum)
+        if pendingWriteOffset == 0 { pendingAttempt?.willWrite() }
         peripheral.writeValue(
             data.subdata(in: pendingWriteOffset..<end),
             for: characteristic,
@@ -610,6 +678,8 @@ final class BluetoothPrinterController: NSObject, ObservableObject, CBCentralMan
         let continuation = pendingWriteContinuation
         let transferredByteCount = pendingWriteData?.count ?? 0
         pendingWriteContinuation = nil
+        pendingWriteID = nil
+        pendingAttempt = nil
         pendingWriteData = nil
         pendingWriteOffset = 0
         if let error {

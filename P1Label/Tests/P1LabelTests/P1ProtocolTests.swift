@@ -101,6 +101,52 @@ struct P1ProtocolTests {
         #expect(records[1]["序号"] == "2")
     }
 
+    @MainActor
+    @Test func openingFileDoesNotOverwriteAnEditMadeDuringRead() async throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("P1Label-open-\(UUID().uuidString).p1label.json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try DocumentFileService.write(.blank, to: url)
+        let model = AppModel()
+        model.openDocument(from: url)
+        model.document.name = "读取期间的编辑"
+        await model.waitForDocumentOperation()
+        #expect(model.document.name == "读取期间的编辑")
+        #expect(model.currentDocumentURL == nil)
+        #expect(model.printStatus.contains("当前标签已修改"))
+    }
+
+    @MainActor
+    @Test func firstSaveSchedulesAutosaveForEditsMadeWhileWriting() async throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("P1Label-save-\(UUID().uuidString).p1label.json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let model = AppModel()
+        model.saveDocument(to: url)
+        model.document.name = "保存期间的编辑"
+        await model.waitForDocumentOperation()
+        await model.waitForAutosave()
+        #expect(try DocumentFileService.readDocument(from: url).name == "保存期间的编辑")
+        #expect(!model.hasUnsavedChanges)
+    }
+
+    @Test func csvParserReadsSpreadsheetLineEndingsAndBOM() throws {
+        let records = try CSVBatchParser.records(
+            from: Data("\u{FEFF}姓名,备注\r\n小王,\"第一行\r\n第二行\"\r\n小李,正常\r\n".utf8)
+        )
+        #expect(records.count == 2)
+        #expect(records.first?["姓名"] == "小王")
+        #expect(records.first?["备注"] == "第一行\r\n第二行")
+    }
+
+    @Test func csvParserRejectsAmbiguousHeadersAndEmptyData() {
+        for input in ["姓名, 姓名\n一,二", "姓名,\n一,二", "姓名,备注\r\n"] {
+            #expect(throws: CSVBatchParser.CSVError.self) {
+                try CSVBatchParser.records(from: Data(input.utf8))
+            }
+        }
+    }
+
     @Test func csvParserRejectsUnclosedQuotedField() {
         let csv = Data("姓名,备注\n小王,\"未闭合\n".utf8)
         #expect(throws: CSVBatchParser.CSVError.self) {
@@ -173,10 +219,12 @@ struct P1ProtocolTests {
         let view = CanvasLayerInputCapture.KeyView(frame: NSRect(x: 0, y: 0, width: 100, height: 30))
         var singleClicks = 0
         var doubleClicks = 0
+        var deletions = 0
         var movements: [(Double, Double)] = []
         view.onSingleClick = { _ in singleClicks += 1 }
         view.onDoubleClick = { doubleClicks += 1 }
         view.onMove = { movements.append(($0, $1)) }
+        view.onDelete = { deletions += 1 }
 
         let singleClick = try #require(NSEvent.mouseEvent(
             with: .leftMouseDown,
@@ -203,7 +251,7 @@ struct P1ProtocolTests {
         view.mouseDown(with: singleClick)
         view.mouseDown(with: doubleClick)
 
-        for keyCode in [UInt16(123), 124, 125, 126] {
+        for keyCode in [UInt16(123), 124, 125, 126, 51, 117] {
             let event = try #require(NSEvent.keyEvent(
                 with: .keyDown,
                 location: .zero,
@@ -221,6 +269,7 @@ struct P1ProtocolTests {
 
         #expect(singleClicks == 1)
         #expect(doubleClicks == 1)
+        #expect(deletions == 2)
         #expect(movements.map(\.0) == [-0.1, 0.1, 0, 0])
         #expect(movements.map(\.1) == [0, 0, 0.1, -0.1])
     }
@@ -339,8 +388,31 @@ struct P1ProtocolTests {
         let positiveData = try #require(positive.pendingPrint?.data)
 
         #expect(negativeData != positiveData)
-        #expect(negative.lastCalibrationPrintOffsetX == -0.2)
-        #expect(positive.lastCalibrationPrintOffsetX == 0.2)
+        #expect(negative.pendingPrint?.settings?.horizontalOffsetMM == -0.2)
+        #expect(positive.pendingPrint?.settings?.horizontalOffsetMM == 0.2)
+        #expect(negative.lastCalibrationPaper == nil)
+        #expect(positive.lastCalibrationPaper == nil)
+    }
+
+    @MainActor
+    @Test func paperFeedCalibrationIgnoresInversionAndCopies() throws {
+        let model = AppModel()
+        model.printInverted = false
+        model.printCopies = 1
+        model.preparePaperCalibration()
+        let blankJob = try #require(model.pendingPrint?.data)
+
+        model.printInverted = true
+        model.printCopies = 3
+        model.preparePaperCalibration()
+        #expect(model.pendingPrint?.data == blankJob)
+        let job = try #require(model.pendingPrint)
+        let historyID = model.printHistory.begin(job, connection: "测试")
+        model.printHistory.markSucceeded(historyID)
+        model.calibrationOffsetX = 2
+        model.retryPrint(historyID, from: .history)
+        #expect(model.pendingPrintConfirmationMessage.contains("纸张会移动"))
+        #expect(!model.pendingPrintConfirmationMessage.contains("打印偏移"))
     }
 
     @Test func hiddenObjectsDoNotPrint() throws {
@@ -544,6 +616,15 @@ struct P1ProtocolTests {
         #expect(P1DeviceStatus.sdk(code: 0x34).title == "纸仓盖已打开")
         #expect(P1DeviceStatus.sdk(code: 0x33).title == "打印头过热")
         #expect(P1DeviceStatus.sdk(code: 0).isReady)
+    }
+
+    @Test func sdkDeviceStatusTreatsInProgressStatesAsBusyNotFaulty() {
+        #expect(P1DeviceStatus.sdk(code: 0x01).severity == .warning)
+        #expect(!P1DeviceStatus.sdk(code: 0x01).isReady)
+        #expect(P1DeviceStatus.sdk(code: 0x02).severity == .warning)
+        #expect(!P1DeviceStatus.sdk(code: 0x02).isReady)
+        #expect(P1DeviceStatus.sdk(code: 0x00).isReady)
+        #expect(P1DeviceStatus.sdk(code: 0x35).severity == .error)
     }
 
     @Test func rasterCanBeInvertedForSdkAntiColorEquivalent() {
@@ -859,11 +940,27 @@ struct P1ProtocolTests {
         model.calibrationOffsetY = 0
         #expect(!model.hasNonZeroPrintOffset)
         #expect(!model.documentPrintConfirmationMessage.contains("打印偏移"))
-
         model.calibrationOffsetX = -1.2
         #expect(model.hasNonZeroPrintOffset)
         #expect(model.documentPrintConfirmationMessage.contains("打印偏移"))
         #expect(model.documentPrintConfirmationMessage.contains("左右 -1.2 mm"))
+    }
+
+    @MainActor
+    @Test func pendingPrintConfirmationWarnsAboutPaperFeedForCalibration() throws {
+        let suiteName = "P1LabelTests.\(UUID().uuidString)"
+        let preferences = try #require(UserDefaults(suiteName: suiteName))
+        defer { preferences.removePersistentDomain(forName: suiteName) }
+        let model = AppModel(preferences: preferences)
+
+        #expect(model.pendingPrint == nil)
+        #expect(model.pendingPrintConfirmationMessage.contains("标签"))
+
+        model.prepareTestPrint()
+        let calibration = try #require(model.pendingPrint)
+        #expect(calibration.source == .calibration)
+        #expect(model.pendingPrintConfirmationMessage.contains("纸张会移动"))
+        #expect(model.pendingPrintConfirmationMessage.contains("定位校准标签"))
     }
 
     @MainActor
@@ -959,6 +1056,17 @@ struct P1ProtocolTests {
     }
 
     @MainActor
+    @Test func batchConfirmationIncludesAllCopies() async throws {
+        let model = AppModel()
+        model.addTextLayer()
+        model.serialCount = 2
+        model.printCopies = 3
+        model.prepareBatchPrint()
+        await model.waitForPrintPreparation()
+        #expect(model.pendingPrint?.name == "批量标签（6 张）")
+    }
+
+    @MainActor
     @Test func cancellingBatchPreparationCannotPublishAStalePrintJob() async throws {
         let model = AppModel()
         model.addTextLayer()
@@ -970,6 +1078,26 @@ struct P1ProtocolTests {
 
         #expect(model.pendingPrint == nil)
         #expect(model.printStatus == "已取消打印")
+    }
+
+    @MainActor
+    @Test func calibrationSupersedesQueuedDocumentPrint() async throws {
+        let model = AppModel()
+        model.addTextLayer()
+        model.prepareDocumentPrint()
+        model.prepareTestPrint()
+        let calibration = try #require(model.pendingPrint)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(calibration.source == .calibration)
+        #expect(model.pendingPrint?.id == calibration.id)
+    }
+
+    @Test func batchFieldsKeepImportedPlaceholderTextLiteral() {
+        let rendered = PrintJobBuilder.substituteFields(
+            in: "{{名称}} / {{编号}} / {{未知}}",
+            record: ["名称": "{{编号}}", "编号": "001"]
+        )
+        #expect(rendered == "{{编号}} / 001 / {{未知}}")
     }
 
     @Test func bluetoothTransferTimeoutScalesAndIsBounded() {
@@ -1112,6 +1240,95 @@ struct P1ProtocolTests {
         #expect(!relaunched.canRetry(id))
     }
 
+    @MainActor
+    @Test func printHistoryRejectionBeforeSendingStaysRetryable() throws {
+        let suiteName = "P1LabelTests.reject.\(UUID().uuidString)"
+        let preferences = try #require(UserDefaults(suiteName: suiteName))
+        defer { preferences.removePersistentDomain(forName: suiteName) }
+        let store = PrintHistoryStore(preferences: preferences)
+        let job = PendingPrint(
+            data: Data([0x1F, 0x2A, 0x33]),
+            name: "被拒标签",
+            source: .document
+        )
+
+        let id = store.begin(job, connection: "蓝牙 · P1")
+        // A job the printer refused before sending is cancelled, not failed…
+        store.markCancelled(id, detail: "未发送：打印机缺纸")
+        #expect(store.entries.first?.status == .cancelled)
+        #expect(store.entries.first?.detail == "未发送：打印机缺纸")
+        // …and stays retryable so the user can fix the printer and send again.
+        #expect(store.canRetry(id))
+        let retried = try #require(store.retryJob(id))
+        #expect(retried.data == job.data)
+        #expect(retried.name == job.name)
+    }
+
+    @MainActor
+    @Test func interruptedBatchBlocksRetryFromTheFirstWriteAttempt() throws {
+        let suiteName = "P1LabelTests.interrupted.\(UUID().uuidString)"
+        let preferences = try #require(UserDefaults(suiteName: suiteName))
+        defer { preferences.removePersistentDomain(forName: suiteName) }
+        let store = PrintHistoryStore(preferences: preferences)
+        let job = PendingPrint(data: Data(repeating: 1, count: 4096 * 10), name: "批次", source: .document)
+        for failAt in [1, 4] {
+            let id = store.begin(job, connection: "USB")
+            let attempt = PrintWriteAttempt()
+            #expect(!store.canRetry(id))
+            var calls = 0
+            do {
+                try P1USBTransport.writeChunks(job.data, attempt: attempt) { _, _ in
+                    calls += 1
+                    #expect(attempt.mayHaveSentData)
+                    if calls == failAt { throw PrinterTransportError.disconnected }
+                }
+                Issue.record("应在模拟断开时终止发送")
+            } catch PrinterTransportError.disconnected {}
+            #expect(calls == failAt)
+            let outcome = store.finishInterrupted(id, attempt: attempt, cancelled: false, reason: "断开")
+            #expect(!outcome.restorePending)
+            #expect(outcome.message.contains("可能已出纸"))
+            #expect(store.retryJob(id) == nil)
+            #expect(store.entries.first?.status == .failed)
+            #expect(PrintHistoryStore(preferences: preferences).entries.first?.detail == outcome.message)
+        }
+    }
+
+    @MainActor
+    @Test func interruptedPrintSeparatesPreflightAndCancellationFromDelivery() throws {
+        let suiteName = "P1LabelTests.preflight.\(UUID().uuidString)"
+        let preferences = try #require(UserDefaults(suiteName: suiteName))
+        defer { preferences.removePersistentDomain(forName: suiteName) }
+        let store = PrintHistoryStore(preferences: preferences)
+        let job = PendingPrint(data: Data([1]), name: "标签", source: .document)
+        for cancelled in [false, true] {
+            let id = store.begin(job, connection: "蓝牙")
+            let result = store.finishInterrupted(
+                id, attempt: PrintWriteAttempt(), cancelled: cancelled, reason: "未连接"
+            )
+            #expect(result.restorePending == !cancelled)
+            #expect(result.message.contains("未发送"))
+            #expect(store.canRetry(id))
+        }
+        let id = store.begin(job, connection: "蓝牙")
+        let restored = PrintHistoryStore(preferences: preferences)
+        #expect(restored.entries.first?.detail?.contains("可能已出纸") == true)
+        #expect(!restored.canRetry(id))
+        let attempt = PrintWriteAttempt()
+        attempt.willWrite()
+        let result = store.finishInterrupted(id, attempt: attempt, cancelled: true, reason: "")
+        #expect(!result.restorePending)
+        #expect(store.entries.first?.status == .cancelled)
+        #expect(result.message.contains("可能已出纸"))
+        #expect(!store.canRetry(id))
+
+        let sent = store.begin(job, connection: "蓝牙")
+        store.markSucceeded(sent)
+        store.markCancelled(sent)
+        #expect(store.entries.first?.status == .succeeded)
+        #expect(store.canRetry(sent))
+    }
+
     @Test func diagnosticReportContainsUsefulStateWithoutPrivateContent() {
         let report = DiagnosticReportService.report(for: DiagnosticSnapshot(
             generatedAt: Date(timeIntervalSince1970: 0),
@@ -1128,7 +1345,7 @@ struct P1ProtocolTests {
 
         #expect(report.contains("打印机缺纸"))
         #expect(report.contains("SDK 状态码：53"))
-        #expect(report.contains("- 已完成：1"))
+        #expect(report.contains("- 已发送：1"))
         #expect(!report.contains("机密标签内容"))
         #expect(!report.contains("/Users/"))
     }

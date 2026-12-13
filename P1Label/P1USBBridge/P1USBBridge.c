@@ -9,6 +9,7 @@ struct P1USBConnection {
     libusb_context *context;
     libusb_device_handle *handle;
     int interface_number;
+    int alternate_setting;
     unsigned char out_endpoint;
 };
 
@@ -76,6 +77,7 @@ P1USBConnection *p1_usb_open(P1USBResult *result) {
                 if ((candidate->bmAttributes & LIBUSB_TRANSFER_TYPE_MASK) == LIBUSB_TRANSFER_TYPE_BULK &&
                     (candidate->bEndpointAddress & LIBUSB_ENDPOINT_DIR_MASK) == LIBUSB_ENDPOINT_OUT) {
                     connection->interface_number = descriptor->bInterfaceNumber;
+                    connection->alternate_setting = descriptor->bAlternateSetting;
                     connection->out_endpoint = candidate->bEndpointAddress;
                     found = 1;
                     break;
@@ -95,6 +97,19 @@ P1USBConnection *p1_usb_open(P1USBResult *result) {
 
     libusb_set_auto_detach_kernel_driver(connection->handle, 1);
     if (libusb_claim_interface(connection->handle, connection->interface_number) != 0) {
+        libusb_close(connection->handle);
+        libusb_exit(connection->context);
+        free(connection);
+        set_result(result, P1USBResultClaimFailed);
+        return NULL;
+    }
+
+    if (libusb_set_interface_alt_setting(
+            connection->handle,
+            connection->interface_number,
+            connection->alternate_setting
+        ) != 0) {
+        libusb_release_interface(connection->handle, connection->interface_number);
         libusb_close(connection->handle);
         libusb_exit(connection->context);
         free(connection);

@@ -46,7 +46,12 @@ enum LabelRasterizer {
 
         for layer in document.layers where !layer.isHidden {
             try Task.checkCancellation()
-            draw(
+            context.saveGState()
+            defer { context.restoreGState() }
+            if layer.kind == .text {
+                context.clip(to: CGRect(x: paperRightAlignment, y: 0, width: paperWidth, height: height))
+            }
+            try draw(
                 layer,
                 in: context,
                 offsetX: Double(paperRightAlignment + horizontalOffset),
@@ -76,7 +81,7 @@ enum LabelRasterizer {
         return result
     }
 
-    private static func draw(_ layer: LabelLayer, in context: CGContext, offsetX: Double, offsetY: Double) {
+    private static func draw(_ layer: LabelLayer, in context: CGContext, offsetX: Double, offsetY: Double) throws {
         let scale = P1PrintGeometry.dotsPerMillimeter
         let rect = CGRect(
             x: (layer.x * scale) + offsetX,
@@ -92,14 +97,14 @@ enum LabelRasterizer {
 
         switch layer.kind {
         case .text:
-            let size = max(6, layer.fontSizeMM * scale)
+            let size = layer.fontSizeMM * scale
             let font = LabelTextMetrics.font(
                 family: layer.fontName,
                 pointSize: size,
                 isBold: layer.isBold,
                 isItalic: layer.isItalic
             )
-            let value = layer.text.isEmpty ? "文字" : layer.text
+            let value = layer.text.isEmpty ? "文本框" : layer.text
             let paragraph = NSMutableParagraphStyle()
             paragraph.alignment = switch layer.textAlignment {
             case .leading: .left
@@ -138,8 +143,10 @@ enum LabelRasterizer {
         case .line:
             NSColor.black.setStroke()
             let path = NSBezierPath()
-            path.move(to: rect.origin)
-            path.line(to: CGPoint(x: rect.maxX, y: rect.maxY))
+            let start = LabelLineGeometry.localEndpoint(end: .start, in: rect.size, centered: layer.lineUsesEndpoints)
+            let end = LabelLineGeometry.localEndpoint(end: .end, in: rect.size, centered: layer.lineUsesEndpoints)
+            path.move(to: CGPoint(x: rect.minX + start.x, y: rect.minY + start.y))
+            path.line(to: CGPoint(x: rect.minX + end.x, y: rect.minY + end.y))
             path.lineWidth = 2
             path.stroke()
 
@@ -164,20 +171,27 @@ enum LabelRasterizer {
                 context.restoreGState()
             }
 
-        case .qrCode:
-            if let image = qrImage(for: layer.text.isEmpty ? "P1 Label" : layer.text) {
-                image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
+        case .qrCode, .barcode:
+            let image = if layer.kind == .qrCode {
+                Self.qrImage(for: layer.text)
+            } else {
+                Self.barcodeImage(for: layer.text)
             }
-
-        case .barcode:
-            if let image = barcodeImage(for: layer.text.isEmpty ? "P1-0001" : layer.text) {
-                image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
+            guard let image else {
+                context.restoreGState()
+                throw RenderError.invalidCodeContent(
+                    layer.name,
+                    LabelCodeContent.issue(kind: layer.kind, text: layer.text)?.message
+                        ?? "内容无法编码，请缩短后再试"
+                )
             }
+            image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
         }
         context.restoreGState()
     }
 
     private static func qrImage(for value: String) -> NSImage? {
+        guard LabelCodeContent.issue(kind: .qrCode, text: value) == nil else { return nil }
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(value.utf8)
         filter.correctionLevel = "M"
@@ -189,6 +203,7 @@ enum LabelRasterizer {
     }
 
     static func barcodeImage(for value: String) -> NSImage? {
+        guard LabelCodeContent.issue(kind: .barcode, text: value) == nil else { return nil }
         let filter = CIFilter.code128BarcodeGenerator()
         filter.message = Data(value.utf8)
         filter.quietSpace = 7
@@ -206,15 +221,17 @@ enum LabelRasterizer {
         case invalidPaperHeight
         case invalidLayerGeometry
         case invalidOffset
+        case invalidCodeContent(String, String)
 
         var errorDescription: String? {
             switch self {
-            case .cannotCreateCanvas: "无法创建标签画布。"
-            case .cannotReadPixels: "无法读取标签点阵。"
-            case .invalidPaperWidth: "标签宽度必须大于 0 且不能超过 P1 打印头的 48 mm。"
-            case .invalidPaperHeight: "标签高度超出 P1 单页协议支持范围。"
-            case .invalidLayerGeometry: "标签包含无效的元素尺寸或坐标，请检查元素位置和大小。"
-            case .invalidOffset: "打印偏移必须位于 -10 mm 到 10 mm 之间。"
+            case .cannotCreateCanvas: "无法创建标签画布"
+            case .cannotReadPixels: "无法读取标签点阵"
+            case .invalidPaperWidth: "标签宽度必须大于 0 且不能超过 P1 打印头的 48 mm"
+            case .invalidPaperHeight: "标签高度超出 P1 单页协议支持范围"
+            case .invalidLayerGeometry: "标签包含无效的元素尺寸或坐标，请检查元素位置和大小"
+            case let .invalidCodeContent(name, message): "「\(name)」：\(message)"
+            case .invalidOffset: "打印偏移必须位于 -10 mm 到 10 mm 之间"
             }
         }
     }

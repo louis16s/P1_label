@@ -15,8 +15,17 @@ APP_VERSION="${APP_VERSION#v}"
 BUILD_NUMBER="${P1_LABEL_BUILD_NUMBER:-1}"
 ARTIFACTS_DIR="$ROOT_DIR/artifacts"
 LATEST_DIR="$ARTIFACTS_DIR/latest"
-APP_BUNDLE="$LATEST_DIR/$APP_NAME.app"
-ARCHIVE_PATH="$LATEST_DIR/$APP_NAME-macOS26-arm64.zip"
+mkdir -p "$ARTIFACTS_DIR"
+STAGING_DIR="$(mktemp -d "$ARTIFACTS_DIR/.build.XXXXXXXX")"
+cleanup() {
+  if [[ -d "$STAGING_DIR/previous" && ! -e "$LATEST_DIR" ]]; then
+    mv "$STAGING_DIR/previous" "$LATEST_DIR" || return
+  fi
+  rm -r "$STAGING_DIR"
+}
+trap cleanup EXIT
+APP_BUNDLE="$STAGING_DIR/output/$APP_NAME.app"
+ARCHIVE_PATH="$STAGING_DIR/output/$APP_NAME-macOS26-arm64.zip"
 APP_CONTENTS="$APP_BUNDLE/Contents"
 APP_MACOS="$APP_CONTENTS/MacOS"
 APP_RESOURCES="$APP_CONTENTS/Resources"
@@ -25,14 +34,9 @@ APP_BINARY="$APP_MACOS/$APP_NAME"
 INFO_PLIST="$APP_CONTENTS/Info.plist"
 
 cd "$ROOT_DIR"
-if [[ "$MODE" != "--package" && "$MODE" != "package" ]]; then
-  pkill -x "$APP_NAME" >/dev/null 2>&1 || true
-fi
-swift build -c "$BUILD_CONFIGURATION"
+swift build -c "$BUILD_CONFIGURATION" --product P1Label
 BUILD_BINARY="$(swift build -c "$BUILD_CONFIGURATION" --show-bin-path)/$APP_NAME"
 
-mkdir -p "$LATEST_DIR"
-rm -rf "$APP_BUNDLE" "$ARCHIVE_PATH"
 mkdir -p "$APP_MACOS" "$APP_RESOURCES" "$APP_FRAMEWORKS"
 cp "$BUILD_BINARY" "$APP_BINARY"
 cp "$ROOT_DIR/P1Label/Resources/AppIcon.icns" "$APP_RESOURCES/AppIcon.icns"
@@ -78,26 +82,37 @@ cat >"$INFO_PLIST" <<PLIST
 PLIST
 
 SIGNING_IDENTITY="$(/usr/bin/security find-identity -v -p codesigning | /usr/bin/sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' | /usr/bin/head -n 1)"
-if [[ -n "$SIGNING_IDENTITY" ]]; then
-  /usr/bin/codesign --force --timestamp=none --sign "$SIGNING_IDENTITY" "$LIBUSB_BUNDLED"
-  /usr/bin/codesign --force --timestamp=none --sign "$SIGNING_IDENTITY" --entitlements "$ROOT_DIR/P1Label.entitlements" "$APP_BUNDLE"
-else
+if [[ -z "$SIGNING_IDENTITY" ]] ||
+   ! { /usr/bin/codesign --force --timestamp=none --sign "$SIGNING_IDENTITY" "$LIBUSB_BUNDLED" &&
+       /usr/bin/codesign --force --timestamp=none --sign "$SIGNING_IDENTITY" --entitlements "$ROOT_DIR/P1Label.entitlements" "$APP_BUNDLE" &&
+       /usr/bin/codesign --verify --deep --strict "$APP_BUNDLE"; }; then
   /usr/bin/codesign --force --sign - "$LIBUSB_BUNDLED"
   /usr/bin/codesign --force --sign - --entitlements "$ROOT_DIR/P1Label.entitlements" "$APP_BUNDLE"
 fi
+/usr/bin/codesign --verify --deep --strict "$APP_BUNDLE"
 
 # `artifacts/latest` is the only local delivery location. Keep the app and
 # archive together so a zip can never lag behind the app it contains.
 /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ARCHIVE_PATH"
+if [[ -e "$LATEST_DIR" ]]; then
+  mv "$LATEST_DIR" "$STAGING_DIR/previous"
+fi
+mv "$STAGING_DIR/output" "$LATEST_DIR"
+APP_BUNDLE="$LATEST_DIR/$APP_NAME.app"
+APP_BINARY="$APP_BUNDLE/Contents/MacOS/$APP_NAME"
+ARCHIVE_PATH="$LATEST_DIR/$APP_NAME-macOS26-arm64.zip"
 
-open_app() { /usr/bin/open -n "$APP_BUNDLE"; }
+open_app() { /usr/bin/open "$APP_BUNDLE"; }
 
 case "$MODE" in
   run) open_app ;;
   --debug|debug) lldb -- "$APP_BINARY" ;;
   --logs|logs) open_app; /usr/bin/log stream --info --style compact --predicate "process == \"$APP_NAME\"" ;;
   --telemetry|telemetry) open_app; /usr/bin/log stream --info --style compact --predicate "subsystem == \"$BUNDLE_ID\"" ;;
-  --verify|verify) open_app; sleep 1; pgrep -x "$APP_NAME" >/dev/null ;;
+  --verify|verify)
+    /usr/bin/codesign --verify --deep --strict "$APP_BUNDLE"
+    /usr/bin/unzip -tq "$ARCHIVE_PATH"
+    ;;
   --package|package) echo "$ARCHIVE_PATH" ;;
   *) echo "usage: $0 [run|--debug|--logs|--telemetry|--verify|--package]" >&2; exit 2 ;;
 esac

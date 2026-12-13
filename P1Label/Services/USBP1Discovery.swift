@@ -35,8 +35,9 @@ enum P1USBDiscovery {
         defer { IOObjectRelease(iterator) }
 
         var devices: [P1USBDevice] = []
-        var service = IOIteratorNext(iterator)
-        while service != 0 {
+        while true {
+            let service = IOIteratorNext(iterator)
+            guard service != 0 else { break }
             defer { IOObjectRelease(service) }
             // On current macOS USB registry entries expose these numeric keys as
             // `idVendor` and `idProduct` (rather than the older kUSB* names).
@@ -49,7 +50,6 @@ enum P1USBDiscovery {
                 IORegistryEntryGetRegistryEntryID(service, &registryID)
                 devices.append(.init(registryID: registryID, productName: name, locationID: locationID))
             }
-            service = IOIteratorNext(iterator)
         }
         return devices.isEmpty ? libUSBOnlyFallback() : devices
     }

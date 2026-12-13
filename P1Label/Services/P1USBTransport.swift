@@ -12,20 +12,37 @@ actor P1USBTransport {
         }
     }
 
-    func send(_ data: Data) async throws {
+    func send(_ data: Data, attempt: PrintWriteAttempt) async throws {
         guard !data.isEmpty else { return }
+        guard data.count <= PrintJobBuilder.maximumJobBytes else {
+            throw PrinterTransportError.dataTooLarge
+        }
         try beginOperation()
         defer { operationInProgress = false }
         try await Self.runDetached {
             try Self.withConnection { connection in
-                let result: P1USBResult = data.withUnsafeBytes { buffer in
-                    p1_usb_send(
-                        connection,
-                        buffer.bindMemory(to: UInt8.self).baseAddress,
-                        buffer.count
-                    )
+                try Self.writeChunks(data, attempt: attempt) { bytes, count in
+                    let result = p1_usb_send(connection, bytes, count)
+                    guard result == P1USBResultOK else { throw P1USBError(result: result) }
                 }
-                guard result == P1USBResultOK else { throw P1USBError(result: result) }
+            }
+        }
+    }
+
+    nonisolated static func writeChunks(
+        _ data: Data, attempt: PrintWriteAttempt,
+        write: (UnsafePointer<UInt8>, Int) throws -> Void
+    ) throws {
+        try data.withUnsafeBytes { buffer in
+            let bytes = buffer.bindMemory(to: UInt8.self)
+            guard let base = bytes.baseAddress else { return }
+            var offset = 0
+            while offset < bytes.count {
+                try Task.checkCancellation()
+                let count = min(4096, bytes.count - offset)
+                if offset == 0 { attempt.willWrite() }
+                try write(base.advanced(by: offset), count)
+                offset += count
             }
         }
     }
@@ -62,7 +79,12 @@ actor P1USBTransport {
     nonisolated private static func runDetached<Value: Sendable>(
         operation: @escaping @Sendable () throws -> Value
     ) async throws -> Value {
-        let worker = Task.detached(priority: .userInitiated, operation: operation)
+        let worker = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            let result = try operation()
+            try Task.checkCancellation()
+            return result
+        }
         return try await withTaskCancellationHandler {
             try await worker.value
         } onCancel: {
@@ -76,13 +98,13 @@ private struct P1USBError: LocalizedError {
 
     var errorDescription: String? {
         switch result {
-        case P1USBResultNotFound: "未找到德佟 P1 USB 设备。"
-        case P1USBResultInterfaceNotFound: "找到 P1，但没有发现可写入的 USB 打印接口。"
-        case P1USBResultClaimFailed: "P1 打印接口正被其他程序占用。"
-        case P1USBResultWriteFailed: "向 P1 发送打印数据失败。"
-        case P1USBResultInvalidArgument: "打印数据无效。"
-        case P1USBResultReadFailed: "打印机没有返回 USB 端口状态。"
-        default: "无法打开 P1 USB 设备。"
+        case P1USBResultNotFound: "未找到德佟 P1 USB 设备"
+        case P1USBResultInterfaceNotFound: "找到 P1，但没有发现可写入的 USB 打印接口"
+        case P1USBResultClaimFailed: "P1 打印接口正被其他程序占用"
+        case P1USBResultWriteFailed: "向 P1 发送打印数据失败"
+        case P1USBResultInvalidArgument: "打印数据无效"
+        case P1USBResultReadFailed: "打印机没有返回 USB 端口状态"
+        default: "无法打开 P1 USB 设备"
         }
     }
 }

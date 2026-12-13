@@ -20,7 +20,7 @@ struct PrintHistoryView: View {
                     PrintHistoryRow(
                         entry: entry,
                         canRetry: store.canRetry(entry.id),
-                        retry: { model.retryPrint(entry.id) },
+                        retry: { model.retryPrint(entry.id, from: .history) },
                         cancel: { model.cancelPrintJob(entry.id) }
                     )
                 }
@@ -44,15 +44,6 @@ struct PrintHistoryView: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text("此操作不会删除标签文件")
-        }
-        .alert("确认重新打印", isPresented: Binding(
-            get: { model.pendingPrint?.source == .history },
-            set: { if !$0 { model.cancelPendingPrint() } }
-        )) {
-            Button("取消", role: .cancel) { model.cancelPendingPrint() }
-            Button("确认打印") { model.confirmPendingPrint() }
-        } message: {
-            Text(model.documentPrintConfirmationMessage)
         }
     }
 }
@@ -97,7 +88,7 @@ private struct PrintHistoryRow: View {
             if entry.status == .sending {
                 Button("取消") { cancel() }
             } else {
-                Button("再次打印") { retry() }
+                Button(entry.status == .succeeded ? "再次打印…" : "重试…") { retry() }
                     .disabled(!canRetry)
                     .help(canRetry ? "重新确认并发送此任务" : "此任务的打印数据已释放")
             }

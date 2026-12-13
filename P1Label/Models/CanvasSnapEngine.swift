@@ -39,13 +39,14 @@ struct CanvasSnapTargets: Sendable {
         y proposedY: Double,
         layerSize: CGSize,
         paper: PaperSize,
+        allowsOverflow: Bool = false,
         threshold: Double = 0.3,
         gridStep: Double? = 0.5
     ) -> CanvasSnapResult {
         let maximumX = max(0, paper.widthMM - layerSize.width)
         let maximumY = max(0, paper.heightMM - layerSize.height)
-        let clampedX = min(max(0, proposedX), maximumX)
-        let clampedY = min(max(0, proposedY), maximumY)
+        let clampedX = allowsOverflow ? proposedX : min(max(0, proposedX), maximumX)
+        let clampedY = allowsOverflow ? proposedY : min(max(0, proposedY), maximumY)
         let xMatch = bestMatch(
             origin: clampedX,
             length: layerSize.width,
@@ -58,11 +59,11 @@ struct CanvasSnapTargets: Sendable {
             targets: vertical,
             threshold: threshold
         )
-        let x = min(max(0, xMatch?.origin ?? grid(clampedX, step: gridStep)), maximumX)
-        let y = min(max(0, yMatch?.origin ?? grid(clampedY, step: gridStep)), maximumY)
+        let x = xMatch?.origin ?? grid(clampedX, step: gridStep)
+        let y = yMatch?.origin ?? grid(clampedY, step: gridStep)
         return CanvasSnapResult(
-            x: x,
-            y: y,
+            x: allowsOverflow ? x : min(max(0, x), maximumX),
+            y: allowsOverflow ? y : min(max(0, y), maximumY),
             guides: CanvasGuideState(
                 verticalMM: xMatch?.target,
                 horizontalMM: yMatch?.target

@@ -3,69 +3,83 @@ import SwiftUI
 struct PrinterView: View {
     @Environment(\.openWindow) private var openWindow
     @Bindable var model: AppModel
-    @ObservedObject private var bluetoothPrinter: BluetoothPrinterController
-
-    init(model: AppModel) {
-        self.model = model
-        _bluetoothPrinter = ObservedObject(wrappedValue: model.bluetoothPrinter)
-    }
+    private var bluetoothPrinter: BluetoothPrinterController { model.bluetoothPrinter }
 
     var body: some View {
         Form {
-            Section {
-                HStack(alignment: .top, spacing: 12) {
+            Section("连接状态") {
+                HStack(alignment: .center, spacing: 7) {
                     Image(systemName: model.hasConnectedPrinter ? "printer.fill" : "printer")
-                        .font(.system(size: 30))
                         .foregroundStyle(connectionStatusColor)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(model.hasConnectedPrinter ? model.activePrintConnectionName : "尚未连接")
-                            .font(.headline)
-                        Text(connectionStatusTitle)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(connectionStatusColor)
-                        Text(connectionStatusDetail)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        if let code = displayedDeviceStatus?.code, code != 0 {
-                            Text("SDK 状态码 \(code)")
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                        }
+                    Text(model.hasConnectedPrinter ? model.activePrintConnectionName
+                         : model.isDiscoveringUSB ? "正在检测 USB…" : "未连接")
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button(action: refreshConnectionAndStatus) {
+                        Image(systemName: "arrow.clockwise")
                     }
-
-                    Spacer()
-
-                    Button("刷新", systemImage: "arrow.clockwise") {
-                        refreshConnectionAndStatus()
+                    .accessibilityLabel("刷新连接")
+                    .help("重新检测 USB 或读取已连接的打印机状态")
+                    .disabled(model.isDiscoveringUSB || model.isVerifyingUSB || model.isSendingPrint)
+                }
+                if model.hasConnectedPrinter {
+                    Text(connectionStatusTitle)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(connectionStatusColor)
+                }
+                if !model.hasConnectedPrinter || displayedDeviceStatus?.isReady != true || model.isVerifyingUSB {
+                    Text(connectionStatusDetail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if model.hasPrintWaitingInPrinterPane, !model.hasConnectedPrinter {
+                    let jobName = model.pendingPrint?.name ?? "标签"
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("待打印：\(jobName)").font(.caption).lineLimit(2)
+                        Button("取消待打印任务") { model.cancelPendingPrint() }
                     }
-                    .help("重新检测连接并读取打印机状态")
-                    .disabled(model.isVerifyingUSB)
                 }
             }
-            Section("USB 目标设备") {
-                LabeledContent("目标设备", value: "DeTong P1 · VID 3533 · PID 5A11")
-                if model.usbDevices.isEmpty {
-                    Text("当前未检测到 P1，接入 USB 后使用上方“刷新”")
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(model.usbDevices) { device in
-                        LabeledContent(
-                            device.productName,
-                            value: device.locationID.map {
-                                String(format: "位置 %08X", $0)
-                            } ?? "已连接"
-                        )
+            Section("蓝牙") {
+                HStack {
+                    Text(bluetoothStateText)
+                    Spacer()
+                    if bluetoothPrinter.state == .scanning {
+                        Button("停止扫描") { bluetoothPrinter.stopScan() }
+                    } else {
+                        Button("扫描蓝牙") { bluetoothPrinter.startScan() }
                     }
                 }
-                HStack {
-                    Button("验证打印通道", systemImage: "checkmark.circle") {
-                        model.verifyUSBInterface()
+                if model.bluetoothPrinter.peripherals.isEmpty {
+                    Text("尚未发现蓝牙设备")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(model.bluetoothPrinter.peripherals) { device in
+                        HStack {
+                            Image(systemName: bluetoothSignalIcon(device.rssi))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 18)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(device.name).lineLimit(1)
+                                Text("信号 \(device.rssi) dBm")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if model.bluetoothPrinter.connectedID == device.id {
+                                Button("断开连接") {
+                                    model.bluetoothPrinter.disconnect()
+                                }
+                            } else {
+                                Button("连接") {
+                                    model.bluetoothPrinter.connect(to: device.id)
+                                }
+                                .disabled(model.bluetoothPrinter.isConnecting)
+                            }
+                        }
                     }
-                    .disabled(model.usbDevices.isEmpty || model.isVerifyingUSB)
-                    Button("打印校准页…", systemImage: "printer") {
-                        model.prepareTestPrint()
-                    }
-                    .disabled(model.usbDevices.isEmpty)
                 }
             }
             Section("纸张与打印") {
@@ -95,86 +109,49 @@ struct PrinterView: View {
                     Text("最快 · 5").tag(5)
                 }
                 Stepper("打印份数：\(model.printCopies)", value: $model.printCopies, in: 1...99)
+                Toggle("反色打印", isOn: $model.printInverted)
                 Button("校准纸张间隙…", systemImage: "arrow.up.and.down.text.horizontal") {
-                    model.preparePaperCalibration()
+                    model.preparePaperCalibration(from: .printer)
                 }
                 .disabled(!model.hasConnectedPrinter || model.paperMode == .continuous)
-                Text("分页协议会提交页高和间隙长度，并在页结束时由传感器定位下一张标签")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
-            Section("蓝牙") {
-                HStack {
-                    Text(bluetoothStateText)
-                    Spacer()
-                    Button("扫描") { model.bluetoothPrinter.startScan() }
-                        .disabled(model.bluetoothPrinter.state == .scanning)
-                    Button("停止") { model.bluetoothPrinter.stopScan() }
-                        .disabled(model.bluetoothPrinter.state != .scanning)
-                }
-                if model.bluetoothPrinter.peripherals.isEmpty {
-                    Text("尚未发现蓝牙设备")
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(model.bluetoothPrinter.peripherals) { device in
-                        HStack {
-                            Image(systemName: bluetoothSignalIcon(device.rssi))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 18)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(device.name)
-                                Text("信号 \(device.rssi) dBm")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if model.bluetoothPrinter.connectedID == device.id {
-                                Button("断开连接") {
-                                    model.bluetoothPrinter.disconnect()
-                                }
-                            } else {
-                                Button("连接") {
-                                    model.bluetoothPrinter.connect(to: device.id)
-                                }
-                                .disabled(model.bluetoothPrinter.isConnecting)
-                            }
+            Section {
+                DisclosureGroup("USB 诊断与校准") {
+                    if model.usbDevices.isEmpty {
+                        Text("未检测到 USB 打印机")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(model.usbDevices) { device in
+                            Text(device.productName)
                         }
                     }
-                }
-            }
-            Section("记录与诊断") {
-                HStack {
-                    Button("打印历史…", systemImage: "clock.arrow.circlepath") {
-                        openWindow(id: "print-history")
+                    Button("验证打印通道", systemImage: "checkmark.circle") {
+                        model.verifyUSBInterface()
                     }
-                    Button("导出脱敏诊断报告…", systemImage: "square.and.arrow.up") {
-                        model.requestExportDiagnosticReport()
+                    .disabled(model.usbDevices.isEmpty || model.isVerifyingUSB || model.isSendingPrint)
+                    Button("打印校准页…", systemImage: "printer") {
+                        model.prepareTestPrint(from: .printer)
+                    }
+                    .disabled(!model.hasConnectedPrinter || model.isSendingPrint)
+                }
+                DisclosureGroup("记录与诊断") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Button("打印历史…", systemImage: "clock.arrow.circlepath") {
+                            openWindow(id: "print-history")
+                        }
+                        Button("导出脱敏诊断…", systemImage: "square.and.arrow.up") {
+                            model.requestExportDiagnosticReport()
+                        }
+                        Text("不包含标签内容、文件路径、设备标识或打印数据")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
-                Text("诊断报告不会包含标签内容、文件路径、设备标识或打印数据")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
-        .navigationTitle("打印机")
-        .task {
-            if model.usbDevices.isEmpty {
-                refreshConnectionAndStatus()
-            }
-        }
-        .alert("确认打印校准页", isPresented: Binding(
-            get: {
-                model.pendingPrint?.source == .calibration
-                    || model.pendingPrint?.source == .paperCalibration
-            },
-            set: { if !$0 { model.cancelPendingPrint() } }
-        )) {
-            Button("取消", role: .cancel) { model.cancelPendingPrint() }
-            Button("确认打印") { model.confirmPendingPrint() }
-        } message: {
-            Text("将向德佟 P1 发送“\(model.pendingPrint?.name ?? "校准任务")”。纸张会移动，请确认纸卷安装正确。")
-        }
+        .controlSize(.small)
     }
 
     private var bluetoothStateText: String {
@@ -193,9 +170,6 @@ struct PrinterView: View {
             return
         }
         model.refreshUSBDevices()
-        if !model.usbDevices.isEmpty {
-            model.refreshPrinterStatus()
-        }
     }
 
     private var displayedDeviceStatus: P1DeviceStatus? {
@@ -213,10 +187,11 @@ struct PrinterView: View {
     }
 
     private var connectionStatusDetail: String {
+        guard model.hasConnectedPrinter else {
+            return "接入 USB 后点刷新，或扫描蓝牙"
+        }
         guard let status = displayedDeviceStatus else {
-            return model.hasConnectedPrinter
-                ? "使用“刷新”读取缺纸、开盖、过热等设备状态"
-                : model.printStatus
+            return "点刷新读取设备状态"
         }
         if model.printStatus.contains("验证") {
             return model.printStatus

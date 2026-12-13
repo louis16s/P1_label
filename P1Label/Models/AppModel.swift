@@ -8,6 +8,9 @@ final class AppModel {
     var document = LabelDocument.blank {
         didSet { documentDidChange(from: oldValue) }
     }
+    var showsTemplateGallery = false
+    var inspectorSection: EditorInspectorSection = .paper
+    var showsPrinterSettings = false
     var selectedLayerID: UUID?
     var selectedLayerIDs: Set<UUID> = []
     private var storedPrintStatus = "尚未连接打印机"
@@ -19,13 +22,19 @@ final class AppModel {
     var isVerifyingUSB = false
     private(set) var lastCalibrationPrintOffsetX = 0.0
     private(set) var lastCalibrationPrintOffsetY = 0.0
-    var printerPortStatus: P1PrinterPortStatus?
+    private(set) var lastCalibrationPaper: PaperSize?
+    private(set) var lastCalibrationPrintID: UUID?
     var deviceStatus: P1DeviceStatus?
-    var batchRecords: [[String: String]] = []
+    var batchRecords: [[String: String]] = [] {
+        didSet { batchDataRevision = UUID() }
+    }
+    private(set) var batchDataRevision = UUID()
     var serialStart = 1
     var serialCount = 10
     var currentDocumentURL: URL?
     var pendingPrint: PendingPrint?
+    private var pendingPrintFailure: String?
+    private(set) var printConfirmationLocation: PrintConfirmationLocation = .editor
     private(set) var pendingDocumentAction: PendingDocumentAction?
     var paperMode: P1PaperMode {
         didSet { preferences.set(paperMode.rawValue, forKey: "paperMode") }
@@ -89,12 +98,17 @@ final class AppModel {
     @ObservationIgnored private var autosaveTask: Task<Void, Never>?
     @ObservationIgnored private var documentOperationTask: Task<Void, Never>?
     @ObservationIgnored private var documentOperationID: UUID?
+    @ObservationIgnored private var documentSessionID = UUID()
     @ObservationIgnored private var usbDiscoveryTask: Task<Void, Never>?
-    @ObservationIgnored private var usbDiscoveryID: UUID?
+    private var usbDiscoveryID: UUID?
+    var isDiscoveringUSB: Bool { usbDiscoveryID != nil }
+    @ObservationIgnored private var usbVerificationTask: Task<Void, Never>?
     @ObservationIgnored private var printerStatusTask: Task<Void, Never>?
     @ObservationIgnored private var printCompletionResetTask: Task<Void, Never>?
     @ObservationIgnored private var printPreparationTask: Task<Void, Never>?
-    @ObservationIgnored private var printPreparationID: UUID?
+    private var printPreparationID: UUID?
+    private(set) var isImportingImages = false
+    var isPreparingPrint: Bool { printPreparationID != nil }
     @ObservationIgnored private var printSendingTask: Task<Void, Never>?
     @ObservationIgnored private var activePrintHistoryID: UUID?
     @ObservationIgnored private var terminationCompletion: ((Bool) -> Void)?
@@ -131,6 +145,19 @@ final class AppModel {
         selectedLayerID = nil
     }
 
+    deinit {
+        autosaveTask?.cancel()
+        documentOperationTask?.cancel()
+        usbDiscoveryTask?.cancel()
+        usbVerificationTask?.cancel()
+        printerStatusTask?.cancel()
+        printCompletionResetTask?.cancel()
+        printPreparationTask?.cancel()
+        printSendingTask?.cancel()
+        terminationWaitTask?.cancel()
+        diagnosticExportTask?.cancel()
+    }
+
     var selectedLayerIsLocked: Bool {
         selectedLayers.contains(where: \.isLocked)
     }
@@ -151,13 +178,34 @@ final class AppModel {
     }
 
     var documentPrintConfirmationMessage: String {
-        var parts = ["将通过\(activePrintConnectionName)发送“\(pendingPrint?.name ?? "标签")”。"]
-        if hasNonZeroPrintOffset {
+        let name = pendingPrint?.name ?? "标签"
+        var parts = [hasConnectedPrinter
+            ? "将通过\(activePrintConnectionName)发送“\(name)”"
+            : "待打印：“\(name)”"]
+        let offsetX = pendingPrint?.settings?.horizontalOffsetMM ?? calibrationOffsetX
+        let offsetY = pendingPrint?.settings?.verticalOffsetMM ?? calibrationOffsetY
+        if abs(offsetX) > 0.0001 || abs(offsetY) > 0.0001 {
             parts.append(
-                "打印偏移：左右 \(formatMillimeters(calibrationOffsetX)) mm，上下 \(formatMillimeters(calibrationOffsetY)) mm。"
+                "打印偏移：左右 \(formatMillimeters(offsetX)) mm，上下 \(formatMillimeters(offsetY)) mm"
             )
         }
         return parts.joined(separator: " ")
+    }
+
+    /// Single confirmation copy for every pending print source. Calibration
+    /// jobs move the paper, so they warn about the feed; document and retry
+    /// jobs report the offsets that will actually be sent.
+    var pendingPrintConfirmationMessage: String {
+        if let pendingPrintFailure {
+            return "上次发送未完成：\(pendingPrintFailure)\n请检查打印机和已出纸的标签后再重试"
+        }
+        let connectionHint = hasConnectedPrinter ? "" : "\n请先连接德佟 P1，再确认打印"
+        switch pendingPrint?.source {
+        case .calibration, .paperCalibration:
+            return "“\(pendingPrint?.name ?? "校准任务")”；纸张会移动，请确认纸卷安装正确" + connectionHint
+        case .document, nil:
+            return documentPrintConfirmationMessage + connectionHint
+        }
     }
 
     var canAlignSelection: Bool {
@@ -192,13 +240,7 @@ final class AppModel {
 
     private func performNewDocument(_ template: DocumentTemplate) {
         cancelDocumentOperation()
-        autosaveTask?.cancel()
-        LabelPreviewCache.shared.removeAll()
-        replaceDocumentWithoutHistory(template.makeDocument())
-        selectedLayerID = nil
-        selectedLayerIDs = []
-        currentDocumentURL = nil
-        resetHistory()
+        switchDocument(to: template.makeDocument(), url: nil)
         printStatus = template == .blank ? "已新建标签" : "已从“\(template.displayName)”新建标签"
     }
 
@@ -386,14 +428,27 @@ final class AppModel {
     }
 
     func importImage(from url: URL) {
-        let name = url.deletingPathExtension().lastPathComponent
+        importImages(from: [url])
+    }
+
+    func importImages(from urls: [URL], at position: CGPoint? = nil) {
+        guard !urls.isEmpty else { return }
         let files = documentFiles
         startDocumentOperation(failurePrefix: "导入图片失败") {
-            .importedImage(
-                try await files.readImage(from: url),
-                name: name
-            )
+            var images: [(DocumentFileService.ImportedImage, String)] = []
+            var remainingBytes = DocumentLimits.maximumDocumentImageBytes
+            for url in urls {
+                try Task.checkCancellation()
+                let image = try await files.readImage(from: url)
+                guard image.data.count <= remainingBytes else {
+                    throw DocumentFileError.invalidDocumentContent
+                }
+                remainingBytes -= image.data.count
+                images.append((image, url.deletingPathExtension().lastPathComponent))
+            }
+            return .importedImages(images, position)
         }
+        isImportingImages = true
     }
 
     private func startDocumentOperation(
@@ -404,33 +459,36 @@ final class AppModel {
         cancelDocumentOperation()
         autosaveTask?.cancel()
         let operationID = UUID()
+        let documentAtStart = document
+        let sessionAtStart = documentSessionID
         documentOperationID = operationID
         documentOperationTask = Task { [weak self] in
             do {
                 let result = try await operation()
                 guard let self else { return }
-                guard !Task.isCancelled,
-                      self.documentOperationID == operationID else {
-                    if let action {
-                        self.cancelDocumentAction(action)
-                    }
-                    self.finishDocumentOperation(id: operationID)
-                    return
+                guard self.documentOperationID == operationID else { return }
+                defer { self.finishDocumentOperation(id: operationID) }
+                guard !Task.isCancelled, self.documentSessionID == sessionAtStart else { return }
+                if case .opened = result, self.document != documentAtStart {
+                    self.printStatus = "打开期间当前标签已修改，请重新打开文件"
+                } else {
+                    self.applyDocumentOperationResult(result)
                 }
-                self.applyDocumentOperationResult(result)
-                self.finishDocumentOperation(id: operationID)
             } catch is CancellationError {
+                guard let self, self.documentOperationID == operationID else { return }
+                defer { self.finishDocumentOperation(id: operationID) }
+                guard self.documentSessionID == sessionAtStart else { return }
                 if let action {
-                    self?.cancelDocumentAction(action)
+                    self.cancelDocumentAction(action)
                 }
-                self?.finishDocumentOperation(id: operationID)
             } catch {
                 guard let self, self.documentOperationID == operationID else { return }
+                defer { self.finishDocumentOperation(id: operationID) }
+                guard self.documentSessionID == sessionAtStart else { return }
                 self.printStatus = "\(failurePrefix)：\(error.localizedDescription)"
                 if let action {
                     self.cancelDocumentAction(action)
                 }
-                self.finishDocumentOperation(id: operationID)
             }
         }
     }
@@ -455,12 +513,40 @@ final class AppModel {
         case let .importedCSV(records):
             batchRecords = records
             printStatus = "已载入 \(records.count) 条批量数据"
-        case let .importedImage(imported, name):
-            addImageLayer(data: imported.data, name: name, aspectRatio: imported.aspectRatio)
+        case let .importedImages(images, position):
+            let totalBytes = document.layers.reduce(0) { $0 + ($1.imageData?.count ?? 0) }
+                + images.reduce(0) { $0 + $1.0.data.count }
+            guard totalBytes <= DocumentLimits.maximumDocumentImageBytes,
+                  document.layers.count + images.count <= DocumentLimits.maximumLayerCount else {
+                printStatus = "导入图片失败：标签的图片容量或元素数量已达上限"
+                return
+            }
+            let layers = images.enumerated().map { index, item in
+                let (image, name) = item
+                let stagger = Double(index % 6)
+                let x = (position.map { Double($0.x) } ?? 4) + stagger
+                let y = (position.map { Double($0.y) } ?? 4) + stagger
+                var layer = LabelLayer.image(
+                    image.data, name: name, x: x, y: y, aspectRatio: image.aspectRatio,
+                    imageFingerprint: image.fingerprint
+                )
+                let paper = document.paper
+                let scale = min(1, paper.widthMM / layer.width, paper.heightMM / layer.height)
+                layer.width = max(DocumentLimits.minimumDimensionMM, layer.width * scale)
+                layer.height = max(DocumentLimits.minimumDimensionMM, layer.height * scale)
+                layer.x = min(max(0, layer.x), max(0, paper.widthMM - layer.width))
+                layer.y = min(max(0, layer.y), max(0, paper.heightMM - layer.height))
+                return layer
+            }
+            document.layers.append(contentsOf: layers)
+            selectedLayerID = layers.last?.id
+            selectedLayerIDs = Set(layers.map(\.id))
+            printStatus = "已导入 \(layers.count) 张图片"
         }
     }
 
     private func cancelDocumentOperation() {
+        if isImportingImages { isImportingImages = false }
         documentOperationID = nil
         documentOperationTask?.cancel()
         documentOperationTask = nil
@@ -468,8 +554,12 @@ final class AppModel {
 
     private func finishDocumentOperation(id: UUID) {
         guard documentOperationID == id else { return }
+        if isImportingImages { isImportingImages = false }
         documentOperationID = nil
         documentOperationTask = nil
+        if hasUnsavedChanges, pendingDocumentAction == nil {
+            scheduleAutosave()
+        }
     }
 
     func waitForDocumentOperation() async {
@@ -478,19 +568,27 @@ final class AppModel {
     }
 
     func loadDocument(_ document: LabelDocument, from url: URL) {
+        switchDocument(to: document, url: url)
+        printStatus = "已打开标签“\(document.name)”"
+    }
+
+    private func switchDocument(to document: LabelDocument, url: URL?) {
+        documentSessionID = UUID()
         autosaveTask?.cancel()
+        cancelPendingPrint()
+        batchRecords = []
         LabelPreviewCache.shared.removeAll()
         replaceDocumentWithoutHistory(document)
-        selectedLayerID = document.layers.last?.id
+        selectedLayerID = url == nil ? nil : document.layers.last?.id
         selectedLayerIDs = Set(selectedLayerID.map { [$0] } ?? [])
         currentDocumentURL = url
         resetHistory()
-        printStatus = "已打开标签“\(document.name)”。"
     }
 
     func addTextLayer() {
-        var layer = LabelLayer.text("文字", x: 4, y: 4, fontSizeMM: 3)
-        layer.name = "文本"
+        var layer = LabelLayer.text("文本框", x: 4, y: 4, fontSizeMM: 3)
+        layer.name = "文本框"
+        layer.autoFitsText = true
         document.layers.append(layer)
         selectedLayerID = layer.id
         selectedLayerIDs = [layer.id]
@@ -521,7 +619,7 @@ final class AppModel {
         document.layers.append(layer)
         selectedLayerID = layer.id
         selectedLayerIDs = [layer.id]
-        printStatus = "已导入图片“\(name)”。"
+        printStatus = "已导入图片“\(name)”"
     }
 
     func duplicateSelectedLayer() {
@@ -563,7 +661,8 @@ final class AppModel {
             return
         }
         if let text = pasteboard.string(forType: .string), !text.isEmpty {
-            let layer = LabelLayer.text(text, x: 4, y: 4, fontSizeMM: 3)
+            var layer = LabelLayer.text(text, x: 4, y: 4, fontSizeMM: 3)
+            layer.autoFitsText = true
             document.layers.append(layer)
             selectedLayerID = layer.id
             selectedLayerIDs = [layer.id]
@@ -619,15 +718,49 @@ final class AppModel {
         scheduleAutosave()
     }
 
+    func beginDocumentEditTransaction() {
+        history.beginTransaction()
+    }
+
+    func endDocumentEditTransaction() {
+        history.endTransaction()
+    }
+
     private func documentDidChange(from oldValue: LabelDocument) {
-        guard !suppressHistory, oldValue != document else { return }
+        guard !suppressHistory else { return }
+        var normalized = Self.normalizedDocumentForEditing(document)
+        normalized.updateFittedText(from: oldValue)
+        if normalized != document {
+            suppressHistory = true
+            document = normalized
+            suppressHistory = false
+        }
+        guard oldValue != document else { return }
+        registerDocumentEdit(from: oldValue)
+    }
+
+    /// Canvas dragging changes only position. Keep full-document validation for
+    /// general bindings, but do not rescan every other layer on every mouse event.
+    func moveCanvasLayer(at index: Int, id: UUID, x: Double, y: Double) {
+        guard document.layers.indices.contains(index) else { return }
+        let layer = document.layers[index]
+        guard layer.id == id, !layer.isLocked,
+              let moved = Self.normalizedCanvasMove(layer, toX: x, toY: y, on: document.paper) else { return }
+        let before = document
+        var updated = before
+        updated.layers[index] = moved
+        replaceDocumentWithoutHistory(updated)
+        registerDocumentEdit(from: before)
+    }
+
+    private func registerDocumentEdit(from oldValue: LabelDocument) {
         history.recordChange(from: oldValue)
-        canUndo = history.canUndo
-        canRedo = false
+        if !canUndo { canUndo = history.canUndo }
+        if canRedo { canRedo = false }
         // A direct edit is always dirty. Comparing the complete document to
         // the last saved copy here made every drag and keystroke walk image
         // payloads on the main thread. Undo/redo still perform the exact check.
-        hasUnsavedChanges = true
+        if !hasUnsavedChanges { hasUnsavedChanges = true }
         scheduleAutosave()
     }
 
@@ -663,7 +796,7 @@ final class AppModel {
 
     private func scheduleAutosave() {
         autosaveTask?.cancel()
-        guard currentDocumentURL != nil else { return }
+        guard currentDocumentURL != nil, documentOperationID == nil else { return }
         autosaveTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(1))
             guard !Task.isCancelled, let self, let url = self.currentDocumentURL else { return }
@@ -686,10 +819,12 @@ final class AppModel {
         await task?.value
     }
 
-    func prepareTestPrint() {
+    func prepareTestPrint(from location: PrintConfirmationLocation = .editor) {
+        guard beginPrintPreparation() else { return }
+        printConfirmationLocation = location
         guard P1PrintGeometry.supports(document.paper) else {
             pendingPrint = nil
-            printStatus = "无法生成定位标签：纸张尺寸必须大于 0，宽度不能超过 48 mm。"
+            printStatus = "无法生成定位标签：纸张尺寸必须大于 0，宽度不能超过 48 mm"
             return
         }
         let offsetX = P1PrintGeometry.dots(forMillimeters: calibrationOffsetX)
@@ -699,35 +834,42 @@ final class AppModel {
             paperWidth: document.paper.pixelWidth,
             height: document.paper.pixelHeight
         ).offsetBy(x: offsetX, y: offsetY)
-        lastCalibrationPrintOffsetX = calibrationOffsetX
-        lastCalibrationPrintOffsetY = calibrationOffsetY
         pendingPrint = .init(
             data: repeatedPrintData(for: raster, copies: 1),
             name: "P1 定位校准标签 \(document.paper.displayName)",
-            source: .calibration
+            source: .calibration,
+            settings: currentPrintJobSettings.withCopies(1),
+            calibrationPaper: document.paper
         )
-        printStatus = "定位校准标签已生成，等待确认。"
+        printStatus = "定位校准标签已生成，等待确认"
     }
 
-    func preparePaperCalibration() {
+    func preparePaperCalibration(from location: PrintConfirmationLocation = .editor) {
+        guard beginPrintPreparation() else { return }
+        printConfirmationLocation = location
         guard P1PrintGeometry.supports(document.paper) else {
             pendingPrint = nil
-            printStatus = "无法校准纸张：纸张尺寸必须大于 0，宽度不能超过 48 mm。"
+            printStatus = "无法校准纸张：纸张尺寸必须大于 0，宽度不能超过 48 mm"
             return
         }
         let height = max(1, Int((document.paper.heightMM * 8).rounded()))
         let blank = P1Raster(width: P1Protocol.printWidthBytes * 8, height: height)
         pendingPrint = .init(
-            data: repeatedPrintData(for: blank, copies: 1),
+            data: P1Protocol.printJob(
+                raster: blank,
+                paperMode: paperMode,
+                gapLengthMM: gapLengthMM,
+                darkness: printDarkness,
+                speed: printSpeed
+            ),
             name: "P1 纸张间隙校准",
             source: .paperCalibration
         )
-        printStatus = "纸张校准任务已生成，等待确认。"
+        printStatus = "纸张校准任务已生成，等待确认"
     }
 
     func prepareDocumentPrint() {
-        cancelPrintPreparation()
-        pendingPrint = nil
+        guard beginPrintPreparation() else { return }
         printStatus = "正在生成标签…"
         let document = document
         let settings = currentPrintJobSettings
@@ -743,7 +885,7 @@ final class AppModel {
                 guard !Task.isCancelled,
                       let self,
                       self.printPreparationID == preparationID else { return }
-                pendingPrint = .init(data: data, name: name, source: .document)
+                pendingPrint = .init(data: data, name: name, source: .document, settings: settings)
                 printStatus = "标签已生成，等待确认"
                 finishPrintPreparation(id: preparationID)
             } catch is CancellationError {
@@ -759,28 +901,45 @@ final class AppModel {
 
     func clearBatchData() {
         batchRecords = []
-        printStatus = "已清除 CSV 批量数据。"
+        printStatus = "已清除 CSV 批量数据"
     }
 
-    func prepareBatchPrint() {
-        let records: [[String: String]]
-        if batchRecords.isEmpty {
-            records = (0..<max(1, serialCount)).map {
-                ["序号": String(serialStart + $0)]
-            }
-        } else {
-            records = batchRecords.enumerated().map { index, value in
-                var record = value
-                record["序号"] = String(serialStart + index)
-                return record
-            }
+    var batchRowCount: Int { batchRecords.isEmpty ? max(1, serialCount) : batchRecords.count }
+
+    func prepareBatchPrint(
+        plan: BatchPrintPlan? = nil, trial: Bool = false,
+        expectedRevision: UUID? = nil, expectedCopies: Int? = nil
+    ) {
+        guard beginPrintPreparation() else { return }
+        guard expectedRevision == nil || expectedRevision == batchDataRevision,
+              let plan = plan ?? (try? BatchPrintPlan(scope: .all, totalRows: batchRowCount)),
+              plan.totalRows == batchRowCount, let first = plan.rows.first else {
+            printStatus = "批量数据已变更，请重新选择打印范围"
+            return
+        }
+        guard trial || expectedCopies == nil || expectedCopies == printCopies else {
+            printStatus = "打印份数已变更，请重新核对并确认"
+            return
+        }
+        let rows = trial ? [first] : Array(plan.rows)
+        let records: [[String: String]] = rows.map { row in
+            var record = batchRecords.isEmpty ? [:] : batchRecords[row - 1]
+            record["序号"] = String(serialStart + row - 1)
+            return record
         }
 
-        cancelPrintPreparation()
-        pendingPrint = nil
-        printStatus = "正在生成 \(records.count) 张批量标签…"
         let document = document
-        let settings = currentPrintJobSettings
+        let settings = trial ? currentPrintJobSettings.withCopies(1) : currentPrintJobSettings
+        let labelCount = records.count * settings.copies
+        let name: String
+        if trial {
+            name = "批量试打 · 第 \(first) 行（1 张）"
+        } else if plan.rows.count == plan.totalRows {
+            name = "批量标签（\(labelCount) 张）"
+        } else {
+            name = "批量标签 · \(plan.summary)（\(labelCount) 张）"
+        }
+        printStatus = "正在生成\(name)…"
         let preparationID = UUID()
         printPreparationID = preparationID
         printPreparationTask = Task { [weak self] in
@@ -788,17 +947,19 @@ final class AppModel {
                 let data = try await PrintJobBuilder.batchData(
                     document: document,
                     records: records,
-                    settings: settings
+                    settings: settings,
+                    sourceRows: rows
                 )
                 guard !Task.isCancelled,
                       let self,
                       self.printPreparationID == preparationID else { return }
                 pendingPrint = .init(
                     data: data,
-                    name: "批量标签 × \(records.count)",
-                    source: .document
+                    name: name,
+                    source: .document,
+                    settings: settings
                 )
-                printStatus = "已生成 \(records.count) 张批量标签，等待确认"
+                printStatus = "已生成\(name)，等待确认"
                 finishPrintPreparation(id: preparationID)
             } catch is CancellationError {
                 self?.finishPrintPreparation(id: preparationID)
@@ -811,7 +972,7 @@ final class AppModel {
         }
     }
 
-    private var currentPrintJobSettings: PrintJobSettings {
+    var currentPrintJobSettings: PrintJobSettings {
         PrintJobSettings(
             horizontalOffsetMM: calibrationOffsetX,
             verticalOffsetMM: calibrationOffsetY,
@@ -822,6 +983,15 @@ final class AppModel {
             darkness: printDarkness,
             speed: printSpeed
         )
+    }
+
+    private func beginPrintPreparation() -> Bool {
+        guard !isSendingPrint else { return false }
+        cancelPrintPreparation()
+        pendingPrint = nil
+        pendingPrintFailure = nil
+        printConfirmationLocation = .editor
+        return true
     }
 
     private func cancelPrintPreparation() {
@@ -847,7 +1017,7 @@ final class AppModel {
     }
 
     func refreshUSBDevices() {
-        usbDiscoveryTask?.cancel()
+        guard !isSendingPrint, usbDiscoveryTask == nil else { return }
         let discoveryID = UUID()
         usbDiscoveryID = discoveryID
         usbDiscoveryTask = Task { [weak self] in
@@ -865,11 +1035,14 @@ final class AppModel {
     }
 
     private func applyDiscoveredUSBDevices(_ devices: [P1USBDevice]) {
+        guard devices != usbDevices else { return }
         usbDevices = devices
         guard !devices.isEmpty else {
-            printerPortStatus = nil
+            guard !bluetoothPrinter.isConnected else { return }
+            printerStatusTask?.cancel()
+            usbVerificationTask?.cancel()
             deviceStatus = nil
-            printStatus = "未检测到德佟 P1，请检查 USB 连接。"
+            printStatus = "未检测到德佟 P1，请检查 USB 连接"
             return
         }
         printStatus = "已通过 USB 检测到 P1"
@@ -888,13 +1061,13 @@ final class AppModel {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: maximumDuration)
         while !Task.isCancelled, clock.now < deadline, !hasConnectedPrinter {
-            let devices = await P1USBDiscovery.connectedDevicesAsync()
-            guard !Task.isCancelled else { return }
-            applyDiscoveredUSBDevices(devices)
-            if hasConnectedPrinter {
-                refreshPrinterStatus()
-                return
+            if let discovery = usbDiscoveryTask {
+                await discovery.value
+            } else {
+                refreshUSBDevices()
+                await usbDiscoveryTask?.value
             }
+            guard !Task.isCancelled, !hasConnectedPrinter else { return }
             do {
                 try await clock.sleep(for: interval)
             } catch {
@@ -905,15 +1078,22 @@ final class AppModel {
 
     func verifyUSBInterface() {
         guard !usbDevices.isEmpty, !isVerifyingUSB, !isSendingPrint else { return }
+        usbVerificationTask?.cancel()
         isVerifyingUSB = true
         printStatus = "正在验证 USB 打印通道…"
-        Task {
-            defer { isVerifyingUSB = false }
+        usbVerificationTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.isVerifyingUSB = false
+                self.usbVerificationTask = nil
+            }
             do {
-                try await usbTransport.probe()
-                printStatus = "已验证 P1 USB 打印接口。"
+                try await self.usbTransport.probe()
+                guard !Task.isCancelled, !self.isSendingPrint else { return }
+                self.printStatus = "已验证 P1 USB 打印接口"
             } catch {
-                printStatus = "已检测到 P1；\(error.localizedDescription)"
+                guard !Task.isCancelled, !self.isSendingPrint else { return }
+                self.printStatus = "已检测到 P1；\(error.localizedDescription)"
             }
         }
     }
@@ -924,10 +1104,10 @@ final class AppModel {
         if bluetoothPrinter.isConnected {
             printerStatusTask = Task {
                 do {
-                    let status = try await bluetoothPrinter.requestPrinterStatus() ?? .unknown
+                    let status = try await bluetoothPrinter.requestPrinterStatus()
                     guard !Task.isCancelled else { return }
                     deviceStatus = status
-                    printStatus = "P1 状态：\(deviceStatus?.title ?? "状态未知")"
+                    printStatus = "P1 状态：\(status.title)"
                 } catch {
                     guard !Task.isCancelled else { return }
                     deviceStatus = .unknown
@@ -937,21 +1117,21 @@ final class AppModel {
             return
         }
         guard !usbDevices.isEmpty else {
-            printerPortStatus = nil
             deviceStatus = nil
-            printStatus = "未检测到德佟 P1。"
+            printStatus = "未检测到德佟 P1"
             return
         }
+        let queriedDevices = usbDevices
         printerStatusTask = Task {
             do {
                 let status = try await usbTransport.readPortStatus()
-                guard !Task.isCancelled else { return }
-                printerPortStatus = status
+                guard !Task.isCancelled, usbDevices == queriedDevices,
+                      !bluetoothPrinter.isConnected else { return }
                 deviceStatus = .usb(status)
                 printStatus = "P1 状态：\(status.displayName)"
             } catch {
-                guard !Task.isCancelled else { return }
-                printerPortStatus = nil
+                guard !Task.isCancelled, usbDevices == queriedDevices,
+                      !bluetoothPrinter.isConnected else { return }
                 deviceStatus = nil
                 printStatus = error.localizedDescription
             }
@@ -965,14 +1145,19 @@ final class AppModel {
         for index in layers.indices
         where selectedIDs.contains(layers[index].id) && !layers[index].isLocked {
             let original = layers[index]
-            layers[index].x = min(
-                max(0, layers[index].x + dx),
-                max(0, document.paper.widthMM - layers[index].width)
-            )
-            layers[index].y = min(
-                max(0, layers[index].y + dy),
-                max(0, document.paper.heightMM - layers[index].height)
-            )
+            if original.kind == .text {
+                layers[index].x += dx
+                layers[index].y += dy
+            } else {
+                layers[index].x = min(
+                    max(0, layers[index].x + dx),
+                    max(0, document.paper.widthMM - layers[index].width)
+                )
+                layers[index].y = min(
+                    max(0, layers[index].y + dy),
+                    max(0, document.paper.heightMM - layers[index].height)
+                )
+            }
             changed = changed || layers[index] != original
         }
         if changed {
@@ -1020,13 +1205,45 @@ final class AppModel {
         }
     }
 
+    func showPrinterSettings() { showsPrinterSettings = true }
+
+    func togglePrinterSettings() { showsPrinterSettings.toggle() }
+
+    func movePrintConfirmationToPrinter() {
+        guard pendingPrint != nil else { return }
+        printConfirmationLocation = .printer
+        showPrinterSettings()
+    }
+
+    func presentsPrintConfirmation(in location: PrintConfirmationLocation) -> Bool {
+        guard pendingPrint != nil else { return false }
+        if printConfirmationLocation == .printer {
+            // Wait for connection before presenting the retained job again.
+            return location == .editor && hasConnectedPrinter
+        }
+        return printConfirmationLocation == location
+    }
+
+    var hasPrintWaitingInPrinterPane: Bool {
+        pendingPrint != nil && printConfirmationLocation == .printer
+    }
+
     func confirmPendingPrint() {
         guard let pendingPrint, !isSendingPrint else { return }
+        guard hasConnectedPrinter else {
+            pendingPrintFailure = "尚未连接打印机"
+            return
+        }
+        pendingPrintFailure = nil
         self.pendingPrint = nil
         let connectionName = activePrintConnectionName
+        let bluetoothTarget = bluetoothPrinter.connectedID
         let historyID = printHistory.begin(pendingPrint, connection: connectionName)
         activePrintHistoryID = historyID
+        let attempt = PrintWriteAttempt()
         let precedingStatusTask = printerStatusTask
+        let precedingVerificationTask = usbVerificationTask
+        usbVerificationTask?.cancel()
         printerStatusTask?.cancel()
         printerStatusTask = nil
         isSendingPrint = true
@@ -1041,44 +1258,73 @@ final class AppModel {
             }
             do {
                 await precedingStatusTask?.value
+                await precedingVerificationTask?.value
                 try Task.checkCancellation()
-                if bluetoothPrinter.isConnected {
-                    if let status = try await bluetoothPrinter.requestPrinterStatus(),
+                if let bluetoothTarget {
+                    guard bluetoothPrinter.connectedID == bluetoothTarget else {
+                        throw PrinterTransportError.disconnected
+                    }
+                    // A status query that cannot be answered must not block the
+                    // print itself; the subsequent send reports real channel
+                    // failures with a more accurate message.
+                    if let status = try? await bluetoothPrinter.requestPrinterStatus(),
                        !status.isReady {
                         deviceStatus = status
                         printStatus = "\(status.title)：\(status.detail)"
+                        pendingPrintFailure = printStatus
                         self.pendingPrint = pendingPrint
-                        printHistory.markFailed(historyID, message: printStatus)
+                        // The job never reached the printer: record it as
+                        // cancelled with the reason, not as a send failure, so
+                        // history and the diagnostic report only count jobs
+                        // that were actually attempted.
+                        printHistory.markCancelled(
+                            historyID,
+                            detail: "未发送：\(status.title)"
+                        )
                         return
                     }
-                    try await bluetoothPrinter.send(pendingPrint.data)
+                    try Task.checkCancellation()
+                    guard bluetoothPrinter.connectedID == bluetoothTarget else {
+                        throw PrinterTransportError.disconnected
+                    }
+                    try await bluetoothPrinter.send(pendingPrint.data, attempt: attempt)
                     try Task.checkCancellation()
                     printHistory.markSucceeded(historyID)
+                    recordSuccessfulCalibration(pendingPrint)
                     showPrintCompletedStatus(
-                        "“\(pendingPrint.name)”已通过\(activePrintConnectionName)发送 \(bluetoothPrinter.lastTransferByteCount) 字节"
+                        "“\(pendingPrint.name)”已通过\(connectionName)发送 \(bluetoothPrinter.lastTransferByteCount) 字节"
                     )
                     try? await Task.sleep(for: .milliseconds(500))
+                    guard !Task.isCancelled, bluetoothPrinter.connectedID == bluetoothTarget else { return }
                     if let status = try? await bluetoothPrinter.requestPrinterStatus() {
                         deviceStatus = status
-                        if !status.isReady {
+                        // Only a fault may replace the send confirmation. A
+                        // busy or feeding warning is the expected state right
+                        // after a job and must not hide the success message.
+                        if status.severity == .error {
                             printStatus = "\(status.title)：\(status.detail)"
                         }
                     }
                 } else {
-                    try await usbTransport.send(pendingPrint.data)
+                    try await usbTransport.send(pendingPrint.data, attempt: attempt)
                     try Task.checkCancellation()
                     printHistory.markSucceeded(historyID)
+                    recordSuccessfulCalibration(pendingPrint)
                     showPrintCompletedStatus(
-                        "“\(pendingPrint.name)”已通过\(activePrintConnectionName)发送"
+                        "“\(pendingPrint.name)”已通过\(connectionName)发送"
                     )
                 }
-            } catch is CancellationError {
-                printHistory.markCancelled(historyID, detail: "用户取消了任务")
-                printStatus = "已取消打印任务"
             } catch {
-                printStatus = error.localizedDescription
-                self.pendingPrint = pendingPrint
-                printHistory.markFailed(historyID, message: error.localizedDescription)
+                let outcome = printHistory.finishInterrupted(
+                    historyID, attempt: attempt,
+                    cancelled: Task.isCancelled || error is CancellationError,
+                    reason: error.localizedDescription
+                )
+                printStatus = outcome.message
+                if outcome.restorePending {
+                    pendingPrintFailure = outcome.message
+                    self.pendingPrint = pendingPrint
+                }
             }
         }
     }
@@ -1088,7 +1334,16 @@ final class AppModel {
         await task?.value
     }
 
+    private func recordSuccessfulCalibration(_ job: PendingPrint) {
+        guard let paper = job.calibrationPaper, let settings = job.settings else { return }
+        lastCalibrationPaper = paper
+        lastCalibrationPrintOffsetX = settings.horizontalOffsetMM
+        lastCalibrationPrintOffsetY = settings.verticalOffsetMM
+        lastCalibrationPrintID = job.id
+    }
+
     func cancelPendingPrint() {
+        pendingPrintFailure = nil
         let wasPreparing = printPreparationID != nil
         cancelPrintPreparation()
         guard pendingPrint != nil || wasPreparing else { return }
@@ -1096,7 +1351,7 @@ final class AppModel {
         printStatus = "已取消打印"
     }
 
-    func retryPrint(_ historyID: UUID) {
+    func retryPrint(_ historyID: UUID, from location: PrintConfirmationLocation = .editor) {
         guard !isSendingPrint else {
             printStatus = "当前打印任务完成后才能重试"
             return
@@ -1105,13 +1360,23 @@ final class AppModel {
             printStatus = "此历史任务的打印数据已释放，请重新生成标签"
             return
         }
-        pendingPrint = PendingPrint(data: job.data, name: job.name, source: .history)
+        guard beginPrintPreparation() else { return }
+        printConfirmationLocation = location
+        pendingPrint = PendingPrint(
+            data: job.data,
+            name: job.name,
+            source: job.source,
+            settings: job.settings,
+            calibrationPaper: job.calibrationPaper
+        )
         printStatus = "“\(job.name)”已准备重新打印，等待确认"
     }
 
     func cancelPrintJob(_ historyID: UUID) {
-        guard activePrintHistoryID == historyID else { return }
-        printHistory.markCancelled(historyID, detail: "用户请求取消")
+        guard activePrintHistoryID == historyID,
+              printHistory.entries.contains(where: { $0.id == historyID && $0.status == .sending })
+        else { return }
+        // Wait for the transport to stop before classifying the interruption.
         printSendingTask?.cancel()
         bluetoothPrinter.cancelCurrentTransfer()
         printStatus = bluetoothPrinter.isConnected
@@ -1210,5 +1475,5 @@ private enum DocumentOperationResult: Sendable {
     case exported(url: URL)
     case opened(document: LabelDocument, url: URL)
     case importedCSV([[String: String]])
-    case importedImage(DocumentFileService.ImportedImage, name: String)
+    case importedImages([(DocumentFileService.ImportedImage, String)], CGPoint?)
 }

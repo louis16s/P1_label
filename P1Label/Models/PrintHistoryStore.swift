@@ -1,5 +1,14 @@
 import Foundation
 import Observation
+import Synchronization
+
+// The first write can fail after delivering bytes. Neither transport can
+// prove how many labels came out, even if a write reports no progress.
+final class PrintWriteAttempt: Sendable {
+    private let started = Mutex(false)
+    var mayHaveSentData: Bool { started.withLock { $0 } }
+    func willWrite() { started.withLock { $0 = true } }
+}
 
 struct PrintHistoryEntry: Identifiable, Codable, Equatable, Sendable {
     enum Status: String, Codable, Sendable {
@@ -11,7 +20,7 @@ struct PrintHistoryEntry: Identifiable, Codable, Equatable, Sendable {
         var displayName: String {
             switch self {
             case .sending: "正在发送"
-            case .succeeded: "已完成"
+            case .succeeded: "已发送"
             case .failed: "失败"
             case .cancelled: "已取消"
             }
@@ -30,6 +39,7 @@ struct PrintHistoryEntry: Identifiable, Codable, Equatable, Sendable {
 @MainActor
 @Observable
 final class PrintHistoryStore {
+    private static let checkOutput = "可能已出纸，请核对后只补打缺少的标签"
     private static let maximumEntryCount = 50
     private static let maximumRetryPayloadBytes = 32 * 1_024 * 1_024
     private static let defaultPersistenceKey = "printHistoryMetadata.v1"
@@ -55,7 +65,7 @@ final class PrintHistoryStore {
                 restored = Self.limited(restored)
                 if restored.status == .sending {
                     restored.status = .cancelled
-                    restored.detail = "应用上次退出前未完成"
+                    restored.detail = "\(Self.checkOutput)；上次退出时发送未完成"
                 }
                 return restored
             }
@@ -98,13 +108,29 @@ final class PrintHistoryStore {
         update(id, status: .cancelled, detail: detail)
     }
 
+    func finishInterrupted(
+        _ id: UUID, attempt: PrintWriteAttempt, cancelled: Bool, reason: String
+    ) -> (message: String, restorePending: Bool) {
+        let uncertain = attempt.mayHaveSentData
+        let cause = cancelled ? "用户取消了任务" : PrinterStatusText.normalize(reason)
+        let detail = uncertain ? "\(Self.checkOutput)；\(cause)" : "未发送：\(cause)"
+        update(id, status: cancelled ? .cancelled : .failed, detail: detail, releasePayload: uncertain)
+        return (detail, !uncertain && !cancelled)
+    }
+
+    private func releaseRetryPayload(_ id: UUID) {
+        retryOrder.removeAll { $0 == id }
+        if let removed = retryPayloads.removeValue(forKey: id) {
+            retainedPayloadBytes -= removed.data.count
+        }
+    }
+
     func canRetry(_ id: UUID) -> Bool {
-        retryPayloads[id] != nil
+        retryPayloads[id] != nil && entries.contains { $0.id == id && $0.status != .sending }
     }
 
     func retryJob(_ id: UUID) -> PendingPrint? {
-        guard let job = retryPayloads[id] else { return nil }
-        return PendingPrint(data: job.data, name: job.name, source: job.source)
+        canRetry(id) ? retryPayloads[id] : nil
     }
 
     func clear() {
@@ -116,8 +142,11 @@ final class PrintHistoryStore {
         persist()
     }
 
-    private func update(_ id: UUID, status: PrintHistoryEntry.Status, detail: String?) {
-        guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
+    private func update(
+        _ id: UUID, status: PrintHistoryEntry.Status, detail: String?, releasePayload: Bool = false
+    ) {
+        guard let index = entries.firstIndex(where: { $0.id == id && $0.status == .sending }) else { return }
+        if releasePayload { releaseRetryPayload(id) }
         entries[index].status = status
         entries[index].detail = detail.map { Self.limited($0, maximumCharacters: 500) }
         persist()
@@ -127,10 +156,7 @@ final class PrintHistoryStore {
         guard job.data.count <= Self.maximumRetryPayloadBytes else { return }
         while retainedPayloadBytes + job.data.count > Self.maximumRetryPayloadBytes,
               let oldest = retryOrder.first {
-            retryOrder.removeFirst()
-            if let removed = retryPayloads.removeValue(forKey: oldest) {
-                retainedPayloadBytes -= removed.data.count
-            }
+            releaseRetryPayload(oldest)
         }
         retryPayloads[id] = job
         retryOrder.append(id)
@@ -141,13 +167,7 @@ final class PrintHistoryStore {
         guard entries.count > Self.maximumEntryCount else { return }
         let removedIDs = Set(entries.dropFirst(Self.maximumEntryCount).map(\.id))
         entries.removeLast(entries.count - Self.maximumEntryCount)
-        retryOrder.removeAll { id in
-            guard removedIDs.contains(id) else { return false }
-            if let removed = retryPayloads.removeValue(forKey: id) {
-                retainedPayloadBytes -= removed.data.count
-            }
-            return true
-        }
+        for id in removedIDs { releaseRetryPayload(id) }
     }
 
     private func persist() {

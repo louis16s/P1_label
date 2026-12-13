@@ -1,8 +1,11 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct EditorView: View {
     @Bindable var model: AppModel
+    @State private var zoom = CanvasZoom.fitted
+    @State private var codeEditRequest: CodeEditRequest?
 
     var body: some View {
         HStack(spacing: 0) {
@@ -10,35 +13,83 @@ struct EditorView: View {
                 document: $model.document,
                 selection: $model.selectedLayerID,
                 selections: $model.selectedLayerIDs,
-                moveSelection: model.nudgeSelectedLayer
+                zoom: $zoom,
+                moveSelection: model.nudgeSelectedLayer,
+                commitLayerMove: model.moveCanvasLayer,
+                deleteSelection: model.deleteSelectedLayer,
+                beginEditTransaction: model.beginDocumentEditTransaction,
+                endEditTransaction: model.endDocumentEditTransaction,
+                importImages: model.importImages,
+                addFirstText: model.addTextLayer,
+                chooseTemplate: { model.showsTemplateGallery = true },
+                editCode: { codeEditRequest = CodeEditRequest(layerID: $0) }
             )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
-            EditorInspector(model: model)
-                .frame(width: 310)
+            EditorInspector(model: model, zoom: $zoom, codeEditRequest: codeEditRequest)
+                .frame(width: EditorInspector.preferredWidth)
         }
         .navigationTitle("")
         .safeAreaInset(edge: .bottom) {
-            HStack {
-                Text(model.document.paper.displayName)
-                Text("·")
-                Text("\(model.document.layers.count) 个对象")
-                Spacer()
-                Text(model.printStatus).foregroundStyle(.secondary)
+            HStack(spacing: 12) {
+                Label(model.document.paper.displayName, systemImage: "doc")
+                    .monospacedDigit()
+                Text("\(model.document.layers.count) 个元素")
+                Spacer(minLength: 8)
+                if model.isImportingImages {
+                    ProgressView().controlSize(.small)
+                    Text("正在导入图片…")
+                }
+                if model.isPreparingPrint {
+                    ProgressView().controlSize(.small)
+                }
+                if !model.printStatus.isEmpty,
+                   !["尚未连接打印机", "未连接打印机"].contains(model.printStatus) {
+                    Text(model.printStatus)
+                        .lineLimit(2)
+                        .help(model.printStatus)
+                }
+                if model.isPreparingPrint {
+                    Button("取消生成") { model.cancelPendingPrint() }
+                }
+                Divider().frame(height: 14)
+                Button {
+                    model.togglePrinterSettings()
+                } label: {
+                    Label(model.hasConnectedPrinter ? model.activePrintConnectionName
+                          : model.isDiscoveringUSB ? "检测打印机…" : "未连接打印机",
+                          systemImage: model.hasConnectedPrinter ? "printer.fill" : "printer")
+                    .fixedSize()
+                }
+                .buttonStyle(.borderless)
+                .help("打开打印机设置")
             }
+            .foregroundStyle(.secondary)
             .font(.caption)
-            .padding(.horizontal).padding(.vertical, 8)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
             .background(.bar)
         }
     }
 }
 
 private struct EditableCanvas: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Binding var document: LabelDocument
     @Binding var selection: UUID?
     @Binding var selections: Set<UUID>
+    @Binding var zoom: Double
     let moveSelection: (Double, Double) -> Void
-    @State private var zoom = 1.0
+    let commitLayerMove: (Int, UUID, Double, Double) -> Void
+    let deleteSelection: () -> Void
+    let beginEditTransaction: () -> Void
+    let endEditTransaction: () -> Void
+    let importImages: ([URL], CGPoint?) -> Void
+    let addFirstText: () -> Void
+    let chooseTemplate: () -> Void
+    let editCode: (UUID) -> Void
+    @State private var isImageDropTargeted = false
+    @FocusState private var canvasHasKeyboardFocus: Bool
     @State private var editingObjectID: UUID?
     @State private var snapTargets: CanvasSnapTargets?
     @State private var activeGuides = CanvasGuideState.none
@@ -46,67 +97,96 @@ private struct EditableCanvas: View {
     @AppStorage("snapToGrid") private var snapToGrid = true
     @AppStorage("snapToObjects") private var snapToObjects = true
 
+    private var paperColor: Color {
+        colorScheme == .dark ? Color(red: 0.075, green: 0.080, blue: 0.095) : .white
+    }
+
+    private var workAreaColor: Color {
+        colorScheme == .dark
+            ? Color(red: 0.154, green: 0.160, blue: 0.177)
+            : Color(nsColor: .underPageBackgroundColor)
+    }
+
+    private var paperOutlineColor: Color {
+        colorScheme == .dark ? Color.white.opacity(0.28) : Color.black.opacity(0.20)
+    }
+
     var body: some View {
-        VStack(spacing: 12) {
-            HStack {
-                Text("画布")
-                    .font(.caption.weight(.medium))
-                Spacer()
-                Button { setZoom(zoom - 0.1) } label: {
-                    Image(systemName: "minus.magnifyingglass")
-                }
-                .buttonStyle(.plain)
-                Text("\(Int((zoom * 100).rounded()))%")
-                    .monospacedDigit()
-                    .frame(width: 42)
-                Button { setZoom(zoom + 0.1) } label: {
-                    Image(systemName: "plus.magnifyingglass")
-                }
-                .buttonStyle(.plain)
-                Button("适应画布", systemImage: "arrow.down.right.and.arrow.up.left") { zoom = 1 }
-                    .buttonStyle(.plain)
-                    .help("将整张标签缩放到当前画布")
-            }
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 20)
+        GeometryReader { viewport in
+            let fitScale = CanvasLayout.fitScale(
+                viewport: viewport.size,
+                paper: document.paper
+            )
+            let scale = fitScale * zoom
+            let contentSize = CanvasLayout.contentSize(
+                viewport: viewport.size,
+                paper: document.paper,
+                scale: scale
+            )
 
-            GeometryReader { viewport in
-                let fitScale = CanvasLayout.fitScale(
-                    viewport: viewport.size,
-                    paper: document.paper
-                )
-                let scale = fitScale * zoom
-                let contentSize = CanvasLayout.contentSize(
-                    viewport: viewport.size,
-                    paper: document.paper,
-                    scale: scale
-                )
+            ScrollView([.horizontal, .vertical]) {
+                ZStack {
+                    Rectangle()
+                        .fill(workAreaColor)
+                        .contentShape(Rectangle())
+                        .onTapGesture { clearSelection() }
 
-                ScrollView([.horizontal, .vertical]) {
-                    ZStack {
-                        Rectangle()
-                            .fill(.background.secondary)
-                            .contentShape(Rectangle())
-                            .onTapGesture { clearSelection() }
-
-                        paperCanvas(scale: scale)
+                    paperCanvas(scale: scale)
+                        .overlay {
+                            if isImageDropTargeted {
+                                Rectangle()
+                                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                    if document.layers.isEmpty, !isImageDropTargeted {
+                        EmptyLabelStarter(addText: addFirstText, chooseTemplate: chooseTemplate)
+                            .padding(18)
                     }
-                    .frame(width: contentSize.width, height: contentSize.height)
                 }
-                .scrollIndicators(zoom <= CanvasLayout.noScrollZoom ? .hidden : .automatic)
-                .background(.background.secondary)
+                .frame(width: contentSize.width, height: contentSize.height)
+                .dropDestination(for: URL.self) { urls, location in
+                    let files = urls.filter { url in
+                        guard url.isFileURL,
+                              let type = UTType(filenameExtension: url.pathExtension) else { return false }
+                        return type.conforms(to: .image) || type.conforms(to: .pdf)
+                    }
+                    guard !files.isEmpty else { return false }
+                    let x = (location.x - (contentSize.width - document.paper.widthMM * scale) / 2) / scale
+                    let y = (location.y - (contentSize.height - document.paper.heightMM * scale) / 2) / scale
+                    importImages(files, CGPoint(x: x, y: y))
+                    canvasHasKeyboardFocus = true
+                    return true
+                } isTargeted: {
+                    isImageDropTargeted = $0
+                }
+            }
+            .defaultScrollAnchor(.center, for: .sizeChanges)
+            .scrollIndicators(contentSize.width > viewport.size.width || contentSize.height > viewport.size.height
+                              ? .visible : .hidden)
+            .accessibilityIdentifier("label-editor-canvas")
+            .background(workAreaColor)
+            .focusable()
+            .focusEffectDisabled()
+            .focused($canvasHasKeyboardFocus)
+            .onMoveCommand { direction in
+                guard !selections.isEmpty else { return }
+                switch direction {
+                case .left: moveSelection(-keyboardStep, 0)
+                case .right: moveSelection(keyboardStep, 0)
+                case .up: moveSelection(0, -keyboardStep)
+                case .down: moveSelection(0, keyboardStep)
+                @unknown default: break
+                }
             }
         }
-        .padding(.top, 12)
     }
 
     private func paperCanvas(scale: Double) -> some View {
         ZStack(alignment: .topLeading) {
             Rectangle()
-                .fill(.white)
-                .allowsHitTesting(false)
-            Rectangle()
-                .stroke(.gray.opacity(0.45))
+                .fill(paperColor)
+                .overlay { Rectangle().strokeBorder(paperOutlineColor, lineWidth: 1) }
                 .allowsHitTesting(false)
             alignmentGuides(scale: scale)
             ForEach($document.layers) { $layer in
@@ -119,15 +199,22 @@ private struct EditableCanvas: View {
                     snapToGrid: snapToGrid,
                     paperWidth: document.paper.widthMM,
                     paperHeight: document.paper.heightMM,
+                    paperColor: paperColor,
                     moveSelection: moveSelection,
+                    deleteSelection: deleteSelection,
                     beginDrag: { beginLayerDrag(layer.id) },
                     moveLayer: { x, y in moveLayer(layer.id, proposedX: x, proposedY: y) },
-                    endDrag: endLayerDrag
+                    endDrag: endLayerDrag,
+                    beginEditTransaction: beginEditTransaction,
+                    endEditTransaction: endEditTransaction
                 ) { additive in
                     select(layer.id, additive: additive)
                 } beginEditing: {
                     select(layer.id, additive: false)
                     editingObjectID = layer.kind == .text ? layer.id : nil
+                    if layer.kind == .qrCode || layer.kind == .barcode {
+                        editCode(layer.id)
+                    }
                 } endEditing: {
                     if editingObjectID == layer.id {
                         editingObjectID = nil
@@ -162,6 +249,7 @@ private struct EditableCanvas: View {
     }
 
     private func beginLayerDrag(_ id: UUID) {
+        beginEditTransaction()
         activeGuides = .none
         snapTargets = snapToObjects
             ? CanvasSnapTargets.make(
@@ -190,26 +278,21 @@ private struct EditableCanvas: View {
             y: proposedY,
             layerSize: CGSize(width: layer.width, height: layer.height),
             paper: document.paper,
+            allowsOverflow: layer.kind == .text,
             gridStep: snapToGrid ? 0.5 : nil
         )
         if activeGuides != result.guides {
             activeGuides = result.guides
         }
-        guard layer.x != result.x || layer.y != result.y else { return }
-        var movedLayer = layer
-        movedLayer.x = result.x
-        movedLayer.y = result.y
-        document.layers[index] = movedLayer
+        commitLayerMove(index, id, result.x, result.y)
     }
 
     private func endLayerDrag() {
+        endEditTransaction()
         snapTargets = nil
         activeGuides = .none
     }
 
-    private func setZoom(_ value: Double) {
-        zoom = min(2, max(0.5, (value * 10).rounded() / 10))
-    }
 
     private func select(_ id: UUID, additive: Bool) {
         if additive {
@@ -240,6 +323,7 @@ private struct EditableCanvas: View {
 }
 
 private struct CanvasLayer: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Binding var layer: LabelLayer
     let isSelected: Bool
     let isEditing: Bool
@@ -248,19 +332,27 @@ private struct CanvasLayer: View {
     let snapToGrid: Bool
     let paperWidth: Double
     let paperHeight: Double
+    let paperColor: Color
     let moveSelection: (Double, Double) -> Void
+    let deleteSelection: () -> Void
     let beginDrag: () -> Void
     let moveLayer: (Double, Double) -> Void
     let endDrag: () -> Void
+    let beginEditTransaction: () -> Void
+    let endEditTransaction: () -> Void
     let select: (Bool) -> Void
     let beginEditing: () -> Void
     let endEditing: () -> Void
     @State private var dragStart: CGPoint?
     @State private var resizeStart: LayerRect?
+    @State private var lineDragStart: LabelLayer?
     @FocusState private var isTextFocused: Bool
+
+    private var editorInk: Color { colorScheme == .dark ? Color(white: 0.94) : .black }
 
     var body: some View {
         rendered
+            .opacity(layer.isHidden ? 0.35 : 1)
             .frame(
                 width: max(2, layer.width * scale),
                 height: max(2, layer.height * scale),
@@ -269,7 +361,7 @@ private struct CanvasLayer: View {
             .background {
                 if layer.kind == .text, isSelected {
                     Rectangle()
-                        .fill(Color.white.opacity(0.94))
+                        .fill(colorScheme == .dark ? Color.white.opacity(0.08) : Color.white.opacity(0.94))
                         .allowsHitTesting(false)
                 }
             }
@@ -287,7 +379,7 @@ private struct CanvasLayer: View {
                         normalStep: keyboardStep,
                         onSingleClick: select,
                         onDoubleClick: {
-                            if !layer.isLocked, layer.kind == .text {
+                            if !layer.isLocked, [.text, .qrCode, .barcode].contains(layer.kind) {
                                 beginEditing()
                             } else {
                                 select(false)
@@ -313,7 +405,8 @@ private struct CanvasLayer: View {
                         onDragEnded: {
                             dragStart = nil
                             endDrag()
-                        }
+                        },
+                        onDelete: deleteSelection
                     )
                     .accessibilityLabel(layer.name)
                 }
@@ -333,16 +426,32 @@ private struct CanvasLayer: View {
             }
             .overlay {
                 if isSelected, !layer.isLocked {
-                    ResizeHandles(
-                        keyboardStep: keyboardStep,
-                        select: { select(false) }
-                    ) { handle, translation in
-                        resize(handle: handle, translation: translation)
+                    if layer.kind == .line {
+                        GeometryReader { geometry in
+                            ForEach(LabelLineGeometry.End.allCases, id: \.self) { end in
+                                ResizeBadge(
+                                    keyboardStep: keyboardStep,
+                                    select: { select(false) },
+                                    title: end == .start ? "拖动直线起点" : "拖动直线终点",
+                                    onDrag: { resizeLine(end: end, translation: $0) }
+                                )
+                                .position(LabelLineGeometry.localEndpoint(
+                                    end: end, in: geometry.size, centered: layer.lineUsesEndpoints
+                                ))
+                            }
+                        }
+                    } else {
+                        ResizeHandles(
+                            keyboardStep: keyboardStep,
+                            select: { select(false) }
+                        ) { handle, translation in
+                            resize(handle: handle, translation: translation)
+                        }
+                        .frame(
+                            width: max(2, layer.width * scale),
+                            height: max(2, layer.height * scale)
+                        )
                     }
-                    .frame(
-                        width: max(2, layer.width * scale),
-                        height: max(2, layer.height * scale)
-                    )
                 }
             }
             .rotationEffect(.degrees(layer.rotation))
@@ -369,12 +478,36 @@ private struct CanvasLayer: View {
             }
     }
 
+    private func resizeLine(end: LabelLineGeometry.End, translation: CGSize?) {
+        guard let translation else {
+            if lineDragStart != nil { endEditTransaction() }
+            lineDragStart = nil
+            return
+        }
+        if lineDragStart == nil {
+            lineDragStart = layer
+            beginEditTransaction()
+        }
+        guard let original = lineDragStart else { return }
+        let origin = LabelLineGeometry.endpoint(end, of: original)
+        let proposed = CGPoint(x: snap(origin.x + translation.width / scale),
+                               y: snap(origin.y + translation.height / scale))
+        if let updated = LabelLineGeometry.drag(
+            original, end: end, to: proposed, paper: CGSize(width: paperWidth, height: paperHeight),
+            axisTolerance: 6 / scale, snapAngle: NSEvent.modifierFlags.contains(.shift)
+        ), updated != layer {
+            layer = updated
+        }
+    }
+
     private func resize(handle: ResizeHandlePosition, translation: CGSize?) {
         guard let translation else {
             resizeStart = nil
+            endEditTransaction()
             return
         }
         if resizeStart == nil {
+            beginEditTransaction()
             resizeStart = LayerRect(
                 x: layer.x,
                 y: layer.y,
@@ -420,21 +553,25 @@ private struct CanvasLayer: View {
         snapToGrid ? (value * 2).rounded() / 2 : value
     }
 
+    private var canvasFont: Font {
+        let size = layer.fontSizeMM * scale
+        return layer.fontName == ".AppleSystemUIFont" ? .system(size: size) : .custom(layer.fontName, size: size)
+    }
+
     @ViewBuilder private var rendered: some View {
         switch layer.kind {
         case .text:
             if isEditing {
-                TextField("文字", text: $layer.text, axis: .vertical)
+                TextField("文本框", text: $layer.text, axis: .vertical)
                     .textFieldStyle(.plain)
-                    .font(.custom(layer.fontName, size: max(8, layer.fontSizeMM * scale)))
+                    .font(canvasFont)
                     .fontWeight(layer.isBold ? .bold : .regular)
                     .italic(layer.isItalic)
                     .underline(layer.isUnderline)
                     .strikethrough(layer.isStrikethrough)
                     .multilineTextAlignment(layer.textAlignment.swiftUIAlignment)
-                    .foregroundStyle(.black)
-                    .background(Color.white)
-                    .environment(\.colorScheme, .light)
+                    .foregroundStyle(editorInk)
+                    .background(paperColor)
                     .focused($isTextFocused)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: layer.textAlignment.frameAlignment)
                     .onAppear {
@@ -442,48 +579,78 @@ private struct CanvasLayer: View {
                     }
                     .onExitCommand { endEditing() }
             } else {
-                Text(layer.text.isEmpty ? "文字" : layer.text)
-                    .font(.custom(layer.fontName, size: max(8, layer.fontSizeMM * scale)))
+                Text(layer.text.isEmpty ? "文本框" : layer.text)
+                    .font(canvasFont)
                     .fontWeight(layer.isBold ? .bold : .regular)
                     .italic(layer.isItalic)
                     .underline(layer.isUnderline)
                     .strikethrough(layer.isStrikethrough)
                     .multilineTextAlignment(layer.textAlignment.swiftUIAlignment)
-                    .foregroundStyle(.black)
+                    .foregroundStyle(editorInk)
                     .lineLimit(nil)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: layer.textAlignment.frameAlignment)
             }
         case .rectangle:
-            Rectangle().stroke(.black, lineWidth: max(1, scale / 5))
+            Rectangle().stroke(editorInk, lineWidth: max(1, scale / 5))
         case .ellipse:
-            Ellipse().stroke(.black, lineWidth: max(1, scale / 5))
+            Ellipse().stroke(editorInk, lineWidth: max(1, scale / 5))
         case .line:
-            Path {
-                $0.move(to: .zero)
-                $0.addLine(to: CGPoint(x: layer.width * scale, y: layer.height * scale))
+            GeometryReader { geometry in
+                Path {
+                    $0.move(to: LabelLineGeometry.localEndpoint(
+                        end: .start, in: geometry.size, centered: layer.lineUsesEndpoints
+                    ))
+                    $0.addLine(to: LabelLineGeometry.localEndpoint(
+                        end: .end, in: geometry.size, centered: layer.lineUsesEndpoints
+                    ))
+                }
+                .stroke(editorInk, lineWidth: max(1, scale / 5))
             }
-            .stroke(.black, lineWidth: max(1, scale / 5))
         case .qrCode:
             QRCodeView(value: layer.text)
         case .barcode:
             if let image = LabelPreviewCache.shared.barcode(layer.text) {
-                Image(nsImage: image)
-                    .resizable()
-                    .interpolation(.none)
-                    .scaledToFit()
+                CanvasCodeArtwork(image: image)
             } else {
-                Image(systemName: "barcode").resizable().scaledToFit()
+                Image(systemName: "barcode").resizable().scaledToFit().foregroundStyle(.gray.opacity(0.45))
             }
         case .image:
-            if let image = LabelPreviewCache.shared.imagePreview(for: layer, scale: scale) {
+            AsyncLayerImagePreview(layer: layer, scale: scale)
+        }
+    }
+}
+
+private struct AsyncLayerImagePreview: View {
+    let layer: LabelLayer
+    let scale: Double
+    @State private var image: NSImage?
+
+    private var requestKey: String {
+        let key = LabelPreviewCache.shared.imageKey(for: layer, scale: scale).key
+        return key as String
+    }
+
+    var body: some View {
+        Group {
+            if let image {
                 Image(nsImage: image)
                     .resizable()
                     .interpolation(layer.imagePreviewMode == .printResult ? .none : .high)
                     .aspectRatio(contentMode: layer.imageScaleMode == .fit ? .fit : .fill)
                     .clipped()
             } else {
-                Image(systemName: "photo").resizable().scaledToFit().foregroundStyle(.secondary).padding(4)
+                Image(systemName: "photo")
+                    .resizable()
+                    .scaledToFit()
+                    .foregroundStyle(.secondary)
+                    .padding(4)
             }
+        }
+        .task(id: requestKey) {
+            let cache = LabelPreviewCache.shared
+            let rendered = await cache.imagePreview(for: layer, scale: scale)
+            guard !Task.isCancelled else { return }
+            image = rendered
         }
     }
 }
@@ -538,6 +705,7 @@ private struct ResizeHandles: View {
 private struct ResizeBadge: View {
     let keyboardStep: Double
     let select: () -> Void
+    var title = "拖动调整元素大小"
     let onDrag: (CGSize?) -> Void
 
     var body: some View {
@@ -556,8 +724,8 @@ private struct ResizeBadge: View {
             )
         }
         .frame(width: 12, height: 12)
-        .help("拖动调整元素大小")
-        .accessibilityLabel("调整元素大小")
+        .help(title)
+        .accessibilityLabel(title)
     }
 }
 
@@ -614,13 +782,24 @@ private struct QRCodeView: View {
 
     var body: some View {
         if let image = LabelPreviewCache.shared.qrCode(value) {
-            Image(nsImage: image)
-                .resizable()
-                .interpolation(.none)
-                .scaledToFit()
+            CanvasCodeArtwork(image: image)
         } else {
-            Image(systemName: "qrcode").resizable().scaledToFit()
+            Image(systemName: "qrcode").resizable().scaledToFit().foregroundStyle(.gray.opacity(0.45))
         }
     }
 
+}
+
+/// Codes keep their light quiet zone on the dark editing surface.
+/// The print raster is generated independently of this view.
+private struct CanvasCodeArtwork: View {
+    let image: NSImage
+
+    var body: some View {
+        Image(nsImage: image)
+            .resizable()
+            .interpolation(.none)
+            .scaledToFit()
+            .background(.white)
+    }
 }

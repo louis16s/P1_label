@@ -3,9 +3,38 @@ import Foundation
 import ImageIO
 
 enum LabelImageProcessor {
+    /// Keeps a malformed or oversized document from allocating an unbounded
+    /// Core Graphics bitmap.  The printer head is only 384 dots wide, so
+    /// processing more than a few million pixels has no useful print value.
+    static let maximumRenderPixels = 4_000_000
+
+    static func safeTargetSize(width: Int, height: Int, maximumPixels: Int = maximumRenderPixels) -> (width: Int, height: Int) {
+        let maximumPixels = max(1, maximumPixels)
+        let sourceWidth = max(1, width)
+        let sourceHeight = max(1, height)
+        let pixels = sourceWidth.multipliedReportingOverflow(by: sourceHeight)
+        guard pixels.overflow || pixels.partialValue > maximumPixels else {
+            return (sourceWidth, sourceHeight)
+        }
+        let scale = sqrt(Double(maximumPixels) / Double(sourceWidth) / Double(sourceHeight))
+        let scaledWidth = max(1, Int((Double(sourceWidth) * scale).rounded(.down)))
+        let scaledHeight = max(1, Int((Double(sourceHeight) * scale).rounded(.down)))
+        let width = min(scaledWidth, maximumPixels)
+        return (width, min(scaledHeight, maximumPixels / width))
+    }
+
     static func sourceAspectRatio(data: Data) -> Double? {
-        guard let image = decodedImage(data: data), image.height > 0 else { return nil }
-        return Double(image.width) / Double(image.height)
+        guard let source = imageSource(data),
+              let thumbnail = decodedImage(source: source, maximumPixelSize: 96),
+              thumbnail.height > 0 else { return nil }
+        // Keep exact proportions and EXIF orientation without decoding 4096px just to size a layer.
+        if let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
+           let w = (info[kCGImagePropertyPixelWidth as String] as? NSNumber)?.doubleValue, w > 0,
+           let h = (info[kCGImagePropertyPixelHeight as String] as? NSNumber)?.doubleValue, h > 0 {
+            let orientation = (info[kCGImagePropertyOrientation as String] as? NSNumber)?.intValue ?? 1
+            return (5...8).contains(orientation) ? h / w : w / h
+        }
+        return Double(thumbnail.width) / Double(thumbnail.height)
     }
 
     static func previewImage(
@@ -21,7 +50,8 @@ enum LabelImageProcessor {
             data: data,
             width: width,
             height: height,
-            scaleMode: scaleMode
+            scaleMode: scaleMode,
+            isPreview: true
         ) else { return nil }
         switch previewMode {
         case .color:
@@ -64,12 +94,15 @@ enum LabelImageProcessor {
         return rendered.context.makeImage()
     }
 
-    private static func decodedImage(data: Data) -> CGImage? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+    private static func imageSource(_ data: Data) -> CGImageSource? {
+        CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
+    }
+
+    private static func decodedImage(source: CGImageSource, maximumPixelSize: Int) -> CGImage? {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 4_096,
+            kCGImageSourceThumbnailMaxPixelSize: maximumPixelSize,
             kCGImageSourceShouldCacheImmediately: true
         ]
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
@@ -79,11 +112,17 @@ enum LabelImageProcessor {
         data: Data,
         width: Int,
         height: Int,
-        scaleMode: LabelImageScaleMode
+        scaleMode: LabelImageScaleMode,
+        isPreview: Bool = false
     ) -> (context: CGContext, pixels: UnsafeMutablePointer<UInt8>, width: Int, height: Int)? {
-        guard let source = decodedImage(data: data) else { return nil }
-        let targetWidth = max(1, width)
-        let targetHeight = max(1, height)
+        let target = safeTargetSize(width: width, height: height)
+        let decodeLimit = isPreview && scaleMode == .fit
+            ? max(160, min(4_096, max(target.width, target.height) * 2))
+            : 4_096
+        guard let container = imageSource(data),
+              let source = decodedImage(source: container, maximumPixelSize: decodeLimit) else { return nil }
+        let targetWidth = target.width
+        let targetHeight = target.height
         let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue
             | CGImageAlphaInfo.premultipliedLast.rawValue
         guard let context = CGContext(
@@ -132,6 +171,7 @@ enum LabelImageProcessor {
     ) -> [Double] {
         var values = [Double](repeating: 1, count: width * height)
         for index in values.indices {
+            if index.isMultiple(of: 4096), Task.isCancelled { return values }
             let offset = index * 4
             values[index] = (
                 Double(pixels[offset]) * 0.299
@@ -149,6 +189,7 @@ enum LabelImageProcessor {
     ) {
         let luminance = luminanceValues(pixels: pixels, width: width, height: height)
         for index in luminance.indices {
+            if index.isMultiple(of: 4096), Task.isCancelled { return }
             let value = UInt8(clamping: Int((luminance[index] * 255).rounded()))
             setPixel(pixels, index: index, value: value)
         }
@@ -173,6 +214,7 @@ enum LabelImageProcessor {
         ]
 
         for y in 0..<height {
+            if Task.isCancelled { return }
             for x in 0..<width {
                 let index = y * width + x
                 let oldValue = luminance[index]
